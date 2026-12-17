@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import type { Song } from '@/lib/manifest'
 import { coverUrl, pageCount } from '@/lib/songMedia'
 import { useOwner } from '@/lib/ownerContext'
+import { bagFor, loadBags, saveBags, songKeyOf, type Bags } from '@/lib/shuffleBags'
 import { drawFromBag, poolKey } from '../../scripts/lib/shuffle-bag.mjs'
 
 // ============================================================
@@ -23,42 +24,10 @@ import { drawFromBag, poolKey } from '../../scripts/lib/shuffle-bag.mjs'
 // ============================================================
 
 const enc = (s: string) => encodeURIComponent(s)
-const songKey = (s: Song) => `${s.category}/${s.name}`
+const songKey = songKeyOf
 
-// Session no-repeat memory: one shuffle bag per pool (role × mood), each a Set
-// of songKeys shown this cycle. Persisted so navigating into a sheet and back
-// doesn't re-suggest what you already saw. Stored as { poolKey: [songKey, …] }.
-const BAGS_STORAGE_KEY = 'tabstand:mood-shown'
-
-type Bags = Map<string, Set<string>>
-
-function loadBags(): Bags {
-  try {
-    const raw = localStorage.getItem(BAGS_STORAGE_KEY)
-    const parsed = raw ? JSON.parse(raw) : null
-    // Only accept the current object shape; older formats (arrays) just reset.
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map()
-    const bags: Bags = new Map()
-    for (const [k, arr] of Object.entries(parsed)) {
-      if (Array.isArray(arr)) bags.set(k, new Set(arr.filter((x) => typeof x === 'string')))
-    }
-    return bags
-  } catch {
-    return new Map()
-  }
-}
-
-function saveBags(bags: Bags): void {
-  try {
-    const obj: Record<string, string[]> = {}
-    bags.forEach((set, k) => {
-      obj[k] = Array.from(set)
-    })
-    localStorage.setItem(BAGS_STORAGE_KEY, JSON.stringify(obj))
-  } catch {
-    // Private mode / quota — no-repeat degrades to per-render only
-  }
-}
+// Session no-repeat memory lives in @/lib/shuffleBags — shared with the
+// sheet page's 随机下一首, so both draw from one cycle per pool.
 
 interface Props {
   songs: Song[]
@@ -86,13 +55,8 @@ export default function MoodPick({ songs, categories }: Props) {
     const scoped = songs.filter(
       (s) => (!owner || s.owner === owner) && (forMood ? s.category === forMood : true)
     )
-    const key = poolKey(owner, forMood)
     const bags = bagsRef.current
-    let bag = bags.get(key)
-    if (!bag) {
-      bag = new Set<string>()
-      bags.set(key, bag)
-    }
+    const bag = bagFor(bags, poolKey(owner, forMood))
     const next = drawFromBag(bag, scoped, prev ? songKey(prev) : null, songKey) as Song | null
     if (next) saveBags(bags)
     setCurrent(next)
@@ -132,9 +96,13 @@ export default function MoodPick({ songs, categories }: Props) {
     return (
       <button
         onClick={openPicker}
-        className="flex items-center gap-1.5 rounded-full border border-stone-700 bg-stone-900/70 px-4 py-2 text-sm font-semibold text-stone-200 transition-colors hover:border-amber-500/50 hover:text-amber-300"
+        className="flex items-center justify-center gap-1.5 rounded-full border border-stone-700 bg-stone-900/70 px-4 py-2 text-sm font-semibold text-stone-200 transition-colors hover:border-amber-500/50 hover:text-amber-300"
       >
-        <span className="text-base leading-none">🎲</span> 随机来一首
+        {/* 🎲 already says "random"; on a phone the three-up toolbar has
+            room for the die plus two characters, not five */}
+        <span className="text-base leading-none">🎲</span>
+        <span className="sm:hidden">随机</span>
+        <span className="hidden sm:inline">随机来一首</span>
       </button>
     )
   }
@@ -203,6 +171,7 @@ export default function MoodPick({ songs, categories }: Props) {
                 <img
                   src={cover}
                   alt={current.title}
+                  decoding="async"
                   className="h-full w-full bg-white object-cover object-top"
                 />
               ) : (

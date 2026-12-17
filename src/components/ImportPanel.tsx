@@ -1,8 +1,11 @@
 'use client'
 
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Lightbox from './Lightbox'
+import { onImportRequest } from '@/lib/importBus'
+import { useOwner } from '@/lib/ownerContext'
+import { sourcesForSearch, withoutOptIn } from '@/lib/optInSources'
 
 // ============================================================
 // Import panel — every path (search · paste-URL · upload · paste ·
@@ -55,6 +58,8 @@ interface SourceInfo {
   free: boolean
   searchable: boolean
   external: string | null
+  optIn: boolean
+  note: string | null
 }
 // Per-search status returned alongside results
 interface SourceStatus {
@@ -98,18 +103,32 @@ function guessSongName(title: string): string {
   return title.split(/吉他谱|_|（|\(/)[0].trim() || title
 }
 
+// Sources imported as structured data and typeset here (有谱么): a
+// failure there is never fixed by uploading pictures.
+const TYPESET_HOSTS = ['yopu.co', 'yoopu.me']
+function isTypesetSource(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    return TYPESET_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))
+  } catch {
+    return false
+  }
+}
+
 export default function ImportPanel({
   categories,
   sources,
   songs,
-  owners,
 }: {
   categories: Category[]
   sources: SourceInfo[]
   songs: SongSummary[]
-  owners: string[]
 }) {
   const router = useRouter()
+  // 角色名单从 OwnerProvider 拿，而不是从 props —— 多角色展示关着的时候
+  // 它只报主角色，于是归属选择器跟首页的角色栏一起隐身：平时导入就是导进
+  // 自己的谱库，朋友来了打开角色，才需要问一句「这是谁的」。
+  const { owners } = useOwner()
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<Tab>('search')
 
@@ -120,9 +139,9 @@ export default function ImportPanel({
   const [version, setVersion] = useState('')
   const [category, setCategory] = useState(categories[0]?.key ?? 'strumming')
   // 角色 — defaults to the primary role (scan sorts it first); the selector
-  // shows only when the library is shared (≥2 owners). Empty when there are
-  // no owners at all, and an empty owner is simply not written to meta.json,
-  // so scan's own default applies.
+  // shows only when the roster above has ≥2 names, i.e. 多角色展示打开着的
+  // 共享谱库。Empty when there are no owners at all, and an empty owner is
+  // simply not written to meta.json, so scan's own default applies.
   const [owner, setOwner] = useState(owners[0] ?? '')
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<SearchResult[] | null>(null)
@@ -133,10 +152,23 @@ export default function ImportPanel({
   // pageUrls whose proxied thumbnail failed to load (e.g. an unreachable
   // CDN) — they degrade to the on-demand 预览 button instead of a gap.
   const [thumbErrors, setThumbErrors] = useState<Set<string>>(new Set())
-  // Which searchable sources are active. Default: all of them.
+  // Which searchable sources are active. Default: every searchable
+  // source except the opt-in ones — a source that returns a different
+  // KIND of sheet (有谱么: chords + lyrics, no tab) is noise in the
+  // list until you actually want it, so it waits to be asked.
+  // Ticking one is a per-song choice (see lib/optInSources): the next
+  // song's search drops it again unless it's ticked anew.
   const [selectedSources, setSelectedSources] = useState<Set<string>>(
-    () => new Set(sources.filter((s) => s.searchable).map((s) => s.id))
+    () => new Set(sources.filter((s) => s.searchable && !s.optIn).map((s) => s.id))
   )
+  const optInIds = useMemo(
+    () => new Set(sources.filter((s) => s.optIn).map((s) => s.id)),
+    [sources]
+  )
+  const lastTermRef = useRef('') // term of the previous search; '' after reset
+  const selectedRef = useRef(selectedSources) // latest, for async callbacks
+  selectedRef.current = selectedSources
+  const optInArmedRef = useRef(false) // an opt-in source ticked since then
 
   // Staging / preview state
   const [staging, setStaging] = useState<Staging | null>(null)
@@ -205,6 +237,10 @@ export default function ImportPanel({
 
   const reset = () => {
     reqRef.current++ // invalidate any in-flight scrape/upload/search
+    // Next song starts clean: opt-in sources (有谱么) go back to unticked.
+    lastTermRef.current = ''
+    optInArmedRef.current = false
+    setSelectedSources((prev) => withoutOptIn(prev, optInIds))
     setStaging(null)
     setExcluded(new Set())
     setError('')
@@ -229,7 +265,7 @@ export default function ImportPanel({
   async function scrape(
     targetUrl: string,
     songName: string,
-    hint?: { song?: string; artist?: string; confidence?: number }
+    hint?: { song?: string; artist?: string; confidence?: number; site?: string }
   ) {
     const myReq = ++reqRef.current
     setBusy(true)
@@ -245,6 +281,9 @@ export default function ImportPanel({
           songHint: hint?.song,
           artistHint: hint?.artist,
           confidence: hint?.confidence,
+          // Names the source in the song's stored origin, so the sheet
+          // page can say 「有谱么 ↗」 instead of a bare hostname.
+          siteHint: hint?.site,
         }),
       })
       const data = await res.json()
@@ -269,8 +308,23 @@ export default function ImportPanel({
     }
   }
 
-  async function runSearch(srcSet: Set<string> = selectedSources) {
-    if (!query.trim()) return
+  // `q` / `cat` override the state values: a caller that just set them
+  // (the 找新歌 handoff) would otherwise search with the stale ones.
+  async function runSearch(
+    requested: Set<string> = selectedSources,
+    q: string = query,
+    cat: string = category
+  ) {
+    const term = q.trim()
+    if (!term) return
+    const srcSet = sourcesForSearch(requested, optInIds, {
+      term,
+      lastTerm: lastTermRef.current,
+      armed: optInArmedRef.current,
+    })
+    if (srcSet !== requested) setSelectedSources(srcSet)
+    lastTermRef.current = term
+    optInArmedRef.current = false
     if (srcSet.size === 0) {
       setError('请至少选择一个谱源')
       setResults([])
@@ -288,7 +342,8 @@ export default function ImportPanel({
     try {
       const sourcesParam = encodeURIComponent(Array.from(srcSet).join(','))
       const res = await fetch(
-        `/api/import/search?q=${encodeURIComponent(query.trim())}&sources=${sourcesParam}`
+        `/api/import/search?q=${encodeURIComponent(term)}&sources=${sourcesParam}` +
+          `&category=${encodeURIComponent(cat)}`
       )
       const data = await res.json()
       if (myReq !== reqRef.current) return
@@ -301,12 +356,86 @@ export default function ImportPanel({
     }
   }
 
-  // Toggle a source on/off; re-run immediately if a search is showing
+  // 找新歌 handoff: open on the search tab with the song prefilled and
+  // the search already running, so accepting a recommendation is one
+  // click rather than "close this, open that, retype the name".
+  // Registered once — the handler only calls setters and runSearch,
+  // both of which take everything they need as arguments.
+  const searchRef = useRef(runSearch)
+  searchRef.current = runSearch
+  useEffect(
+    () =>
+      onImportRequest(({ query: q, category: c, owner: o }) => {
+        setOpen(true)
+        setTab('search')
+        reset()
+        setQuery(q)
+        if (c) setCategory(c)
+        if (o) setOwner(o)
+        setResults(null)
+        searchRef.current(undefined, q, c || undefined)
+      }),
+    []
+  )
+
+  // Toggle a source on/off. While this term's results are showing the
+  // change is incremental: off drops that site's rows locally, on
+  // fetches only the sources not yet searched and ranks them together
+  // with the rows already here. A different term on screen → full search.
   function toggleSource(id: string) {
     const next = new Set(selectedSources)
-    next.has(id) ? next.delete(id) : next.add(id)
+    const turningOn = !next.has(id)
+    turningOn ? next.add(id) : next.delete(id)
+    if (turningOn && optInIds.has(id)) optInArmedRef.current = true
     setSelectedSources(next)
-    if (results !== null && query.trim()) runSearch(next)
+
+    const term = query.trim()
+    if (results === null || !term) return
+    if (term !== lastTermRef.current) {
+      runSearch(next)
+      return
+    }
+    if (turningOn) {
+      addSources(next, term)
+      return
+    }
+    setResults(results.filter((r) => r.sourceId !== id))
+    setSourceStatus((prev) => prev?.filter((st) => st.id !== id) ?? null)
+  }
+
+  // Search the selected sources that have no status for this term yet
+  // (usually just the one ticked; more if an earlier add was superseded)
+  // and let the server rank them with the rows already on screen.
+  async function addSources(selected: Set<string>, term: string) {
+    const searched = new Set(sourceStatus?.filter((st) => st.ok).map((st) => st.id) ?? [])
+    const missing = Array.from(selected).filter((id) => !searched.has(id))
+    if (missing.length === 0) return
+    optInArmedRef.current = false // used for this term; the next song starts without it
+    const myReq = ++reqRef.current
+    setBusy(true)
+    setError('')
+    try {
+      const res = await fetch('/api/import/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: term, sources: missing, category, carry: results ?? [] }),
+      })
+      const data = await res.json()
+      if (myReq !== reqRef.current) return
+      if (!res.ok) throw new Error(data.error)
+      // A source switched off while this was in flight stays off.
+      const keep = selectedRef.current
+      const fresh: SourceStatus[] = data.sources ?? []
+      setResults((data.results ?? []).filter((r: SearchResult) => keep.has(r.sourceId)))
+      setSourceStatus((prev) => [
+        ...(prev ?? []).filter((st) => !missing.includes(st.id)),
+        ...fresh.filter((st) => keep.has(st.id)),
+      ])
+    } catch (e) {
+      if (myReq === reqRef.current) setError(e instanceof Error && e.message ? e.message : '搜索失败')
+    } finally {
+      if (myReq === reqRef.current) setBusy(false)
+    }
   }
 
   // On-demand: fetch the first sheet image of one result (sources with no
@@ -461,7 +590,7 @@ export default function ImportPanel({
     return (
       <button
         onClick={() => setOpen(true)}
-        className="flex items-center gap-1.5 rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950 shadow-lg shadow-amber-900/30 transition-colors hover:bg-amber-400"
+        className="flex items-center justify-center gap-1.5 rounded-full bg-amber-500 px-4 py-2 text-sm font-semibold text-stone-950 shadow-lg shadow-amber-900/30 transition-colors hover:bg-amber-400"
       >
         <span className="text-base leading-none">＋</span> 导入
       </button>
@@ -539,7 +668,12 @@ export default function ImportPanel({
         {failedUrl && !staging && (
           <div className="mb-3 flex flex-col gap-2 rounded-lg border border-amber-700/40 bg-amber-950/20 p-3">
             <p className="text-xs text-amber-200/90">
-              {error || '抓不到这页。'}打开原站登录/购买后，把你有权使用的图片用「传图片」导入。
+              {error || '抓不到这页。'}
+              {/* yopu sheets are typeset data, not images: the upload
+                  advice would send the user the wrong way. Its own
+                  error text already says what to do. */}
+              {!isTypesetSource(failedUrl) &&
+                '打开原站登录/购买后，把你有权使用的图片用「传图片」导入。'}
             </p>
             <div className="flex gap-2">
               <a
@@ -637,6 +771,7 @@ export default function ImportPanel({
                     song: r.song,
                     artist: r.artist,
                     confidence: r.confidence,
+                    site: r.site,
                   })
                 }
                 onMagnify={(thumb) => setLightbox({ urls: [thumb], index: 0 })}
@@ -988,14 +1123,20 @@ function SearchTab(props: {
             <button
               key={s.id}
               onClick={() => props.onToggleSource(s.id)}
+              title={s.note ?? undefined}
               className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
                 on
                   ? 'border-amber-500 bg-amber-500/15 text-amber-300'
-                  : 'border-stone-700 text-stone-500 hover:text-stone-300'
+                  : `text-stone-500 hover:text-stone-300 ${
+                      // An opt-in source reads as "available, not on" —
+                      // dashed, the same grammar as the 站外搜索 chips.
+                      s.optIn ? 'border-dashed border-stone-600' : 'border-stone-700'
+                    }`
               }`}
             >
               {s.site}
               {!s.free && <span className="text-[10px] text-amber-500/70">付</span>}
+              {s.optIn && <span className="text-[10px] text-stone-500">·和弦谱</span>}
               {note && <span className="text-stone-500">{note}</span>}
             </button>
           )
@@ -1054,7 +1195,7 @@ function SearchTab(props: {
                 <button
                   onClick={() => props.onPreview(r.pageUrl)}
                   disabled={pv?.status === 'loading'}
-                  title="抓取这条的首张谱图预览一眼"
+                  title="看一眼这条的谱面首页"
                   className="group flex h-14 w-20 shrink-0 flex-col items-center justify-center gap-0.5 rounded bg-stone-800 text-[10px] text-stone-400 hover:bg-stone-700 disabled:opacity-70"
                 >
                   {pv?.status === 'loading' ? (
@@ -1091,7 +1232,9 @@ function SearchTab(props: {
                   <span className={`rounded px-1 py-px text-[10px] font-medium ${r.free ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
                     {r.free ? '免费' : '付费预览'}
                   </span>
-                  {r.site} · 点击抓取
+                  {/* 有谱么 isn't scraped — its sheets are data we typeset
+                      ourselves, so "抓取" would describe the wrong thing. */}
+                  {r.site} · {r.sourceId === 'yopu' ? '和弦谱，点击排版导入' : '点击抓取'}
                 </span>
               </button>
               <a

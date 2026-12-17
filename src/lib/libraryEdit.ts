@@ -58,7 +58,7 @@ function pickExisting(dir: string, files: string[]): string[] {
   return Array.from(new Set(files.filter((f) => available.has(f))))
 }
 
-// Trash bucket label like "strumming-漠河舞厅" / "strumming-漠河舞厅-弹手吉他"
+// Trash bucket label like "strumming-晴天" / "strumming-晴天-简单版"
 function trashLabel(category: string, name: string, version?: string | null): string {
   return [category, name, version].filter(Boolean).join('-')
 }

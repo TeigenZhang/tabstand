@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MAX_SPEED, MIN_SPEED, useAutoScroll } from '@/lib/useAutoScroll'
 import { useWakeLock } from '@/lib/useWakeLock'
+import SheetPage, { type SheetPageData } from './SheetPage'
 
 // ============================================================
 // Sheet viewer — every page is scaled to FIT THE VIEWPORT HEIGHT
@@ -18,6 +19,16 @@ import { useWakeLock } from '@/lib/useWakeLock'
 // Keyboard doubles as Bluetooth pedal:
 //   ↓ / → / PageDown → next screen   ↑ / ← / PageUp → previous
 //   Space → toggle auto-scroll   + / - → speed
+//
+// Touch (phones / tablets on a stand — no pedal, no keyboard):
+//   tap the lower ~¾ → next screen     tap the top ¼ → previous
+//   tap while auto-scrolling → pause (never a jump: you tapped to
+//     stop reading-by-itself, not to lose your place)
+//   swiping still free-scrolls; the next tap re-aligns to a row
+//
+// Loading (slow networks): pages on screen load at once; everything
+// after them loads one page at a time in reading order, so the page
+// you'll turn to next is never fighting the last page for bandwidth.
 // ============================================================
 
 const COLUMN_MODES = ['auto', '1', '2', '3'] as const
@@ -53,16 +64,17 @@ function speedLabel(speed: number): string {
 }
 const GAP = 8 // px, matches the grid gap
 const ROW_PAD = 16 // px, the row's p-2 left+right padding
+// Tap-to-turn geometry: the top slice goes back, everything below goes
+// forward. Forward is ~95% of turns, so it gets the reachable majority.
+const PREV_ZONE = 0.25
+// Absorbs the fractional pixel a smooth scroll can settle on, so a turn
+// from an exact boundary doesn't resolve back to the screen you're on.
+const ALIGN_EPS = 2 // px
+const TAP_HINT_KEY = 'tabstand:tap-hint'
+const TAP_HINT_MS = 4200
 const DEFAULT_ASPECT = 0.72 // typical tab page (width / height)
 const MAX_COLS = 3
 const MIN_READABLE_W = 300 // a page narrower than this is too small to read
-
-function chunk<T>(arr: T[], size: number): T[][] {
-  if (size < 1) return [arr]
-  const out: T[][] = []
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size))
-  return out
-}
 
 // Ideal columns for an even, no-orphan layout:
 //   1–3 pages → that many (3 → 3 across)
@@ -93,7 +105,7 @@ function pickAutoColumns(w: number, h: number, pageCount: number, aspect: number
 
 interface Props {
   title: string
-  imageUrls: string[]
+  pages: SheetPageData[]
   /** Back link — leftmost slot in the top bar */
   leading?: React.ReactNode
   /** Version switcher tabs — rendered after the title */
@@ -104,7 +116,7 @@ interface Props {
 
 export default function SheetViewer({
   title,
-  imageUrls,
+  pages,
   leading,
   tabs,
   actions,
@@ -117,8 +129,11 @@ export default function SheetViewer({
   const [isNarrow, setIsNarrow] = useState(false)
   const [showControls, setShowControls] = useState(false)
   const [size, setSize] = useState({ w: 0, h: 0 })
-  const [aspect, setAspect] = useState(DEFAULT_ASPECT)
-  const aspectMeasured = useRef(false)
+  // Auto columns go by the first page's shape — known up front when the
+  // server could read the file's size, otherwise measured on load
+  const firstAspect =
+    pages[0]?.width && pages[0]?.height ? pages[0].width / pages[0].height : null
+  const [aspect, setAspect] = useState(firstAspect ?? DEFAULT_ASPECT)
   const [light, setLight] = useState<LightMode>('normal')
   const [screen, setScreen] = useState(1)
 
@@ -174,7 +189,7 @@ export default function SheetViewer({
       el.removeEventListener('scroll', onScroll)
       if (rafId) cancelAnimationFrame(rafId)
     }
-  }, [imageUrls.length])
+  }, [pages.length])
 
   // Phones → always 1 column
   useEffect(() => {
@@ -184,6 +199,11 @@ export default function SheetViewer({
     mq.addEventListener('change', update)
     return () => mq.removeEventListener('change', update)
   }, [])
+
+  // Declared after the phone check on purpose: effects run in order, so
+  // this flips in the same commit that learns isNarrow — see loadUpTo
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => setMounted(true), [])
 
   // Track the scroll area's size so auto mode can recompute columns
   // on window resize / full-screen
@@ -197,37 +217,118 @@ export default function SheetViewer({
     return () => ro.disconnect()
   }, [])
 
-  // First page measures the real aspect ratio (better auto columns)
-  const onImgLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    if (aspectMeasured.current) return
-    const im = e.currentTarget
-    if (im.naturalWidth && im.naturalHeight) {
-      setAspect(im.naturalWidth / im.naturalHeight)
-      aspectMeasured.current = true
-    }
-  }
-
   const autoCols = useMemo(
-    () => pickAutoColumns(size.w, size.h, imageUrls.length, aspect),
-    [size, aspect, imageUrls.length]
+    () => pickAutoColumns(size.w, size.h, pages.length, aspect),
+    [size, aspect, pages.length]
   )
 
   const cols = isNarrow
     ? 1
     : Math.min(
         columns === 'auto' ? autoCols : Number(columns),
-        imageUrls.length || 1
+        pages.length || 1
       )
 
-  const rows = useMemo(() => chunk(imageUrls, cols), [imageUrls, cols])
+  const rowCount = Math.max(Math.ceil(pages.length / cols), 1)
 
-  // Page turn = exactly one screen (one row)
-  const turnPage = useCallback((direction: 1 | -1) => {
-    autoScroll.stop()
+  // Load frontier — pages [0, frontier) may download. It covers every
+  // row up to the one on screen, plus the first page whose fate is
+  // still unknown (so the queue drains in order, one page at a time).
+  // Sticky: scrolling back never cancels a download already under way.
+  const [settledPages, setSettledPages] = useState<ReadonlySet<number>>(() => new Set())
+  const onPageSettled = useCallback((i: number) => {
+    setSettledPages((prev) => (prev.has(i) ? prev : new Set(prev).add(i)))
+  }, [])
+  const settled = useMemo(() => {
+    let prefix = 0
+    while (settledPages.has(prefix)) prefix++
+    return prefix
+  }, [settledPages])
+  //
+  // Until the real column count is known (first render, SSR) only page 1
+  // may start: the server's guess is "as many columns as pages", which on
+  // a phone would fire every request at once — the exact thing this
+  // ordering is here to prevent.
+  const layoutKnown = mounted && (isNarrow || size.w > 0)
+  const wanted = layoutKnown
+    ? Math.max(Math.min(screen, rowCount) * cols, settled + 1)
+    : 1
+  const [frontier, setFrontier] = useState(1)
+  useEffect(() => setFrontier((f) => Math.max(f, wanted)), [wanted])
+  const loadUpTo = Math.max(frontier, wanted)
+
+  // Page turn = land on a row boundary, NOT "wherever I am + one screen".
+  // A finger-swipe leaves you mid-row; scrolling by a full screen from
+  // there would keep every later turn cutting a page in half. Turning
+  // forward goes to the next boundary at or after here, backward to the
+  // previous one — so a single tap also repairs a sloppy swipe.
+  const turnPage = useCallback(
+    (direction: 1 | -1) => {
+      autoScroll.stop()
+      const el = scrollRef.current
+      if (!el) return
+      const h = Math.max(el.clientHeight, 1)
+      const index =
+        direction === 1
+          ? Math.floor((el.scrollTop + ALIGN_EPS) / h) + 1
+          : Math.ceil((el.scrollTop - ALIGN_EPS) / h) - 1
+      const target = Math.min(Math.max(index, 0), Math.max(rowCount - 1, 0))
+      el.scrollTo({ top: target * h, behavior: 'smooth' })
+    },
+    [autoScroll, rowCount]
+  )
+
+  // Tap-to-turn — touch only. On a mouse, clicking the sheet to turn is a
+  // surprise (and the pedal/keyboard already covers desktop); a coarse
+  // pointer means fingers, which have no other way to turn a page.
+  const [isTouch, setIsTouch] = useState(false)
+  useEffect(() => {
+    const mq = window.matchMedia('(pointer: coarse)')
+    const update = () => setIsTouch(mq.matches)
+    update()
+    mq.addEventListener('change', update)
+    return () => mq.removeEventListener('change', update)
+  }, [])
+
+  // The zones are invisible, so say so once — placement teaches the
+  // geometry better than words. Shown on the first touch visit ever.
+  const [hint, setHint] = useState(false)
+  const dismissHint = useCallback(() => {
+    setHint(false)
+    try {
+      localStorage.setItem(TAP_HINT_KEY, '1')
+    } catch {
+      // Private mode / quota — the hint just shows again next time
+    }
+  }, [])
+
+  useEffect(() => {
+    // A one-screen song has nothing to turn to — teaching the zones there
+    // would burn the one showing we get on a song that can't demonstrate it
+    if (!isTouch || rowCount < 2) return
+    try {
+      if (localStorage.getItem(TAP_HINT_KEY)) return
+    } catch {
+      return
+    }
+    setHint(true)
+    const timer = setTimeout(dismissHint, TAP_HINT_MS)
+    return () => clearTimeout(timer)
+  }, [isTouch, rowCount, dismissHint])
+
+  const onSheetClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isTouch) return
+    if (hint) dismissHint()
+    // Auto-scroll running → the tap means "hold on", not "skip ahead"
+    if (autoScroll.running) {
+      autoScroll.stop()
+      return
+    }
     const el = scrollRef.current
     if (!el) return
-    el.scrollBy({ top: direction * el.clientHeight, behavior: 'smooth' })
-  }, [autoScroll])
+    const { top, height } = el.getBoundingClientRect()
+    turnPage((e.clientY - top) / Math.max(height, 1) < PREV_ZONE ? -1 : 1)
+  }
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -266,12 +367,18 @@ export default function SheetViewer({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [turnPage, autoScroll])
 
-  let pageNo = 0
 
   return (
     <div data-sheet-viewer className="flex h-dvh flex-col bg-stone-950">
-      {/* Top bar — identity left (back · title · version), tools right */}
-      <header className="relative flex items-center gap-2 border-b border-stone-800/80 bg-stone-950/95 px-3 py-2 backdrop-blur">
+      {/* Top bar — identity left (back · title · version), tools right.
+          The sheet below is object-contain against the leftover height,
+          so every pixel this bar takes shrinks the paper. Under a coarse
+          pointer its controls grow 28px→40px for thumbs (SongNav), and
+          the padding gives back exactly those 12px so the bar height —
+          and the sheet — stay where they were. The controls' hit areas
+          reach into what padding is left, not past it: a hit box poking
+          below the border would eat taps meant for the 上一屏 zone. */}
+      <header className="relative flex items-center gap-2 border-b border-stone-800/80 bg-stone-950/95 px-3 py-2 backdrop-blur coarse:py-1">
         {leading}
 
         <h1 className="font-display min-w-0 shrink truncate text-sm font-medium tracking-wide text-stone-200">
@@ -282,10 +389,10 @@ export default function SheetViewer({
 
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {/* Screen counter — "where am I" recovery while playing */}
-          {rows.length > 1 && (
+          {rowCount > 1 && (
             <span className="font-tuner text-xs text-stone-500">
-              <span className="text-amber-400/90">{Math.min(screen, rows.length)}</span>
-              /{rows.length}屏
+              <span className="text-amber-400/90">{Math.min(screen, rowCount)}</span>
+              /{rowCount}屏
             </span>
           )}
 
@@ -294,7 +401,7 @@ export default function SheetViewer({
             onClick={cycleLight}
             title={`亮度：${LIGHT_LABELS[light]}（点击切换）`}
             aria-label="切换谱面亮度"
-            className={`flex h-7 w-7 items-center justify-center rounded-md text-xs font-medium transition-colors ${
+            className={`tap-pad flex h-7 w-7 touch-manipulation items-center justify-center rounded-md text-xs font-medium transition-colors coarse:h-10 coarse:w-10 coarse:text-sm ${
               light === 'normal'
                 ? 'bg-stone-900 text-stone-400 hover:bg-stone-800 hover:text-stone-100'
                 : 'bg-amber-500/15 text-amber-300 ring-1 ring-inset ring-amber-500/40'
@@ -304,13 +411,13 @@ export default function SheetViewer({
           </button>
 
           {/* Column switch (hidden on phones — always 1 col there) */}
-          <div className="hidden items-center gap-1 rounded-lg bg-stone-900 p-1 md:flex">
+          <div className="hidden items-center gap-1 rounded-lg bg-stone-900 p-1 md:flex coarse:py-0">
             <span className="px-1.5 text-xs text-stone-500">列</span>
             {COLUMN_MODES.map((mode) => (
               <button
                 key={mode}
                 onClick={() => pickColumns(mode)}
-                className={`min-w-7 rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                className={`tap-pad min-w-7 touch-manipulation rounded-md px-2 py-1 text-xs font-medium transition-colors coarse:min-w-10 coarse:px-3 coarse:py-2.5 coarse:text-sm ${
                   columns === mode
                     ? 'bg-amber-500 text-stone-950'
                     : 'text-stone-400 hover:bg-stone-800 hover:text-stone-100'
@@ -325,33 +432,61 @@ export default function SheetViewer({
         </div>
       </header>
 
-      {/* Scrollable sheet area — each row is one screen tall */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto">
-        {rows.map((row, r) => (
-          <div
-            key={r}
-            className="grid h-full gap-2 p-2"
-            style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
-          >
-            {row.map((url) => {
-              const n = ++pageNo
-              return (
-                <div key={url} className="flex min-h-0 items-center justify-center">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={url}
-                    alt={`${title} 第 ${n} 页`}
-                    loading={n <= 4 ? 'eager' : 'lazy'}
-                    onLoad={onImgLoad}
-                    className="max-h-full max-w-full rounded-[3px] bg-white object-contain shadow-md shadow-black/40"
-                    style={{ filter: LIGHT_FILTERS[light] }}
-                  />
-                </div>
-              )
-            })}
-          </div>
-        ))}
+      {/* Scrollable sheet area — each row is one screen tall.
+          ONE flat grid, not a div per row: a page's place in the React
+          tree must not depend on the column count, or switching 列 /
+          rotating the phone would remount every page that changed rows
+          — and a remount cancels its half-finished download.
+          Row height = the scroller's height (measured; 100cqh until then).
+          Row gap is 0 and each cell pads itself (SheetPage py-2), so row
+          boundaries stay exact multiples of the screen for turnPage.
+          The tap zones are computed from the click's Y inside this box
+          rather than laid out as overlay elements: an overlay above the
+          scroller would swallow touch panning, and one inside it would
+          scroll away with the sheet. */}
+      <div
+        ref={scrollRef}
+        onClick={onSheetClick}
+        className="flex-1 select-none overflow-y-auto [container-type:size]"
+      >
+        <div
+          className="grid px-2"
+          style={{
+            gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+            gridAutoRows: size.h ? `${size.h}px` : '100cqh',
+            columnGap: GAP,
+          }}
+        >
+          {pages.map((page, i) => (
+            <SheetPage
+              key={page.url}
+              page={page}
+              index={i}
+              title={title}
+              active={i < loadUpTo}
+              filter={LIGHT_FILTERS[light]}
+              onSettled={onPageSettled}
+              onMeasured={i === 0 && firstAspect === null ? setAspect : undefined}
+            />
+          ))}
+        </div>
       </div>
+
+      {/* First-visit tap hint. Each pill sits INSIDE the zone it names, so
+          position does the explaining; pointer-events-none means the tap
+          that dismisses it still turns the page it was aimed at. */}
+      {hint && (
+        <>
+          {/* Opaque, not tinted: these float over white paper as often as
+              over the dark gutter, and a translucent pill vanishes on it */}
+          <p className="animate-hint pointer-events-none fixed left-1/2 top-16 z-40 -translate-x-1/2 rounded-full border border-stone-700 bg-stone-950/95 px-3.5 py-1.5 text-xs text-stone-300 shadow-lg shadow-black/60">
+            ↑ 轻点上方 · 上一屏
+          </p>
+          <p className="animate-hint pointer-events-none fixed bottom-28 left-1/2 z-40 -translate-x-1/2 rounded-full border border-amber-500/60 bg-stone-950/95 px-3.5 py-1.5 text-xs font-medium text-amber-300 shadow-lg shadow-black/60">
+            轻点下方 · 下一屏 ↓
+          </p>
+        </>
+      )}
 
       {/* Floating auto-scroll control (collapsed by default) */}
       <div className="pointer-events-none absolute right-5 flex flex-col items-end gap-3 bottom-[max(1.25rem,env(safe-area-inset-bottom))]">

@@ -15,14 +15,40 @@
 
 # Generated artifacts
 /output/
+# Resized WebP copies of library pages (scripts/lib/img-variants) — regenerable
+/.cache/
 /data/manifest.json
 tsconfig.tsbuildinfo
+
+# Archived job data from the retired audio-to-chord feature — holds
+# the user's own audio. Kept on disk, never committed.
+/data/transcriptions/
 
 # Personal tab-source archive — keep the example, ignore your own list
 /data/sources.json
 
 # Per-install config (角色名 etc.) — keep the example, ignore your own
 /data/config.json
+
+# 网易云音乐凭证 — MUSIC_U cookie IS the account, never commit it
+/data/netease.json
+
+# 有谱么登录态 — the session cookie IS the account, never commit it
+/data/yopu.json
+
+# Recommender working files (listening history, scores, your verdicts,
+# 你说过自己能唱哪些语言, 上次刷新成功没有)
+/data/netease-cache.json
+/data/recommendations.json
+/data/reco-feedback.json
+/data/reco-prefs.json
+/data/reco-seen.json
+/data/reco-status.json
+/data/listen-history.json
+/data/song-meta-cache.json
+
+# 定时刷新的运行日志
+/data/logs/
 
 # Environment config
 .env.local
@@ -48,3 +74,6 @@ __pycache__/
 .playwright-cli/
 .context/
 backups/
+
+# Screenshots pasted into Claude Code sessions
+.claude-images/

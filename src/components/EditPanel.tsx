@@ -19,7 +19,8 @@ import Lightbox from './Lightbox'
 
 interface PageItem {
   file: string
-  url: string
+  url: string // original scan — the 🔍 lightbox is for detail
+  thumb: string // small preview — the reorder grid
 }
 
 interface Props {
@@ -89,6 +90,7 @@ export default function EditPanel({
   }, [versions])
 
   const urlByFile = useMemo(() => new Map(pages.map((p) => [p.file, p.url])), [pages])
+  const thumbByFile = useMemo(() => new Map(pages.map((p) => [p.file, p.thumb])), [pages])
   const baseUrl = `/song/${category}/${encodeURIComponent(name)}`
   const orderChanged = useMemo(
     () => order.join('\n') !== pages.map((p) => p.file).join('\n'),
@@ -342,7 +344,7 @@ export default function EditPanel({
     return (
       <button
         onClick={() => setOpen(true)}
-        className="whitespace-nowrap rounded-lg px-2 py-1 text-sm text-stone-400 transition-colors hover:bg-stone-800 hover:text-stone-100"
+        className="tap-pad touch-manipulation whitespace-nowrap rounded-lg px-2 py-1 text-sm text-stone-400 transition-colors hover:bg-stone-800 hover:text-stone-100 coarse:px-3 coarse:py-2.5"
         title="编辑页序 / 删页 / 拆版本 / 改名"
       >
         ✎ 编辑
@@ -390,8 +392,9 @@ export default function EditPanel({
               <div key={file} className="relative" title={file}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
-                  src={urlByFile.get(file)}
+                  src={thumbByFile.get(file)}
                   alt={file}
+                  decoding="async"
                   onClick={() => toggleOut(file)}
                   className={`w-full cursor-pointer rounded bg-white transition-opacity ${marked ? 'opacity-25' : ''}`}
                 />

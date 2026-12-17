@@ -8,17 +8,25 @@
   "scripts": {
     "scan": "node scripts/scan.mjs",
     "dev": "npm run scan && next dev -p ${PORT:-6060}",
-    "build": "npm run scan && next build",
+    "build": "npm run scan && npm run warm && next build",
+    "warm": "node scripts/warm-images.mjs",
     "start": "next start -p ${PORT:-6060}",
     "grab": "node scripts/grab.mjs",
-    "test": "node --test \"scripts/**/*.test.mjs\""
+    "guest:smoke": "node scripts/guest-smoke.mjs",
+    "netease:login": "node scripts/netease-login.mjs",
+    "yopu:login": "node scripts/yopu-login.mjs",
+    "recommend": "node scripts/recommend.mjs",
+    "test": "node --import ./scripts/test-register.mjs --test \"scripts/**/*.test.mjs\" \"src/**/*.test.ts\""
   },
   "dependencies": {
     "iconv-lite": "^0.7.2",
-    "next": "14.2.5",
+    "NeteaseCloudMusicApi": "^4.32.0",
+    "next": "14.2.35",
     "pinyin-pro": "^3.26.0",
+    "qrcode-terminal": "^0.12.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "sharp": "^0.35.3",
     "undici": "^8.3.0"
   },
   "devDependencies": {

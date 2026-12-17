@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+// @ts-ignore — plain-JS module shared with the scan CLI
+import { normalizeSongSource } from '../../scripts/lib/song-source.mjs'
 
 // ============================================================
 // Shared library-filesystem primitives — path safety, image
@@ -9,7 +11,10 @@ import { execFileSync } from 'node:child_process'
 // the in-place edit ops (libraryEdit).
 // ============================================================
 
-export const LIBRARY_DIR = path.join(process.cwd(), 'library')
+// Overridable so tests can point at a scratch directory. Production
+// never sets it — the library is always <repo>/library.
+export const LIBRARY_DIR =
+  process.env.TABSTAND_LIBRARY_DIR || path.join(process.cwd(), 'library')
 export const TRASH_DIR = path.join(LIBRARY_DIR, '.trash')
 export const IMAGE_EXT_RE = /\.(png|jpe?g|gif|jfif|webp)$/i
 
@@ -118,6 +123,9 @@ export function appendImages(dir: string, files: string[]): void {
 // ------------------------------------------------------------
 
 export interface SongMeta {
+  /** When the song entered the library (ISO). Stamped once at creation;
+   *  scan falls back to the directory's birthtime for older songs. */
+  addedAt?: string
   artist?: string
   /** 角色 — whose collection this song belongs to, in a shared library.
    *  Blank/missing means the primary role (scan applies DEFAULT_OWNER). */
@@ -130,7 +138,22 @@ export interface SongMeta {
    *  listed sort after these, naturally. First one is the song's
    *  default arrangement when the main sheet is empty. */
   versionOrder?: string[]
+  /** Where the sheet came from, when it was imported from a page.
+   *  Kept so the viewer can offer the way back — most useful for
+   *  有谱么, whose pages are typeset here and carry no watermark to
+   *  trace, and whose original page has playback and transposition. */
+  source?: SongSource
 }
+
+export interface SongSource {
+  /** Display name of the site ('有谱么'), or its hostname. */
+  site: string
+  url: string
+}
+
+// Validation lives in scripts/lib/song-source.mjs — shared with
+// scan.mjs, which reads the same field back out of meta.json.
+export { normalizeSongSource }
 
 export function readSongMeta(songDir: string): SongMeta {
   try {
@@ -164,6 +187,12 @@ export function writeSongMeta(songDir: string, patch: SongMeta): void {
     : []
   if (order.length === 0) delete merged.versionOrder
   else merged.versionOrder = Array.from(new Set(order))
+
+  // An unopenable source is worse than none — it would render a link
+  // that goes nowhere, or somewhere it shouldn't.
+  const source = normalizeSongSource(merged.source)
+  if (source) merged.source = source
+  else delete merged.source
 
   const file = path.join(songDir, 'meta.json')
   if (Object.keys(merged).length === 0) {

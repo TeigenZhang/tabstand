@@ -8,19 +8,38 @@ import type { Song } from '@/lib/manifest'
 
 const enc = (s: string) => encodeURIComponent(s)
 
+/** Server-side resized forms of a page — see scripts/lib/img-variants */
+export type ImgVariant = 'thumb' | 'view'
+
+/**
+ * /api/img URL for a library file. `version` names the revision (mtime
+ * or song rev) — it's what lets the route cache the image for good.
+ */
+export function libraryImgUrl(
+  segments: string[],
+  version: number,
+  variant?: ImgVariant
+): string {
+  const s = variant ? `&s=${variant}` : ''
+  return `/api/img/${segments.map(enc).join('/')}?v=${version}${s}`
+}
+
 // Cover = first page of the main arrangement, or the first
-// version's first page for version-only songs. ?v= busts the 1h
-// image cache when an edit rewrites pages behind stable names.
-export function coverUrl(song: Song): string | null {
-  const v = `?v=${song.rev ?? 0}`
-  if (song.pages.length > 0) {
-    return `/api/img/${enc(song.category)}/${enc(song.name)}/${enc(song.pages[0])}${v}`
-  }
+// version's first page for version-only songs.
+export function coverSegments(song: Song): string[] | null {
+  if (song.pages.length > 0) return [song.category, song.name, song.pages[0]]
   const ver = song.versions[0]
   if (ver?.pages.length) {
-    return `/api/img/${enc(song.category)}/${enc(song.name)}/versions/${enc(ver.name)}/${enc(ver.pages[0])}${v}`
+    return [song.category, song.name, 'versions', ver.name, ver.pages[0]]
   }
   return null
+}
+
+// Covers are ~200 px cards: the thumb is a tenth of the scan's bytes.
+// ?v=rev busts the cache when an edit rewrites pages behind stable names.
+export function coverUrl(song: Song, variant: ImgVariant = 'thumb'): string | null {
+  const segments = coverSegments(song)
+  return segments ? libraryImgUrl(segments, song.rev ?? 0, variant) : null
 }
 
 export function pageCount(song: Song): number {

@@ -4,12 +4,17 @@
 // ============================================================
 import fs from 'node:fs'
 import path from 'node:path'
-import { pinyin } from 'pinyin-pro'
 import { defaultOwner } from './lib/config.mjs'
+import { toFullPinyin, toInitials } from './lib/text.mjs'
+import { normalizeSongSource } from './lib/song-source.mjs'
+import { resolveAddedAt } from './lib/added-at.mjs'
 
 const ROOT = process.cwd()
-const LIBRARY_DIR = path.join(ROOT, 'library')
-const OUTPUT_FILE = path.join(ROOT, 'data', 'manifest.json')
+// Both overridable so the commit tests can scan a scratch library
+// without rewriting the real manifest. Unset in normal use.
+const LIBRARY_DIR = process.env.TABSTAND_LIBRARY_DIR || path.join(ROOT, 'library')
+const OUTPUT_FILE =
+  process.env.TABSTAND_MANIFEST_FILE || path.join(ROOT, 'data', 'manifest.json')
 
 const CATEGORIES = [
   { key: 'strumming', label: '弹唱' },
@@ -38,17 +43,9 @@ const VERSIONS_DIR = 'versions'
 const naturalCompare = (a, b) =>
   a.localeCompare(b, 'zh-CN', { numeric: true })
 
-const normalize = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
-
-// Full pinyin: 南方姑娘 → nanfangguniang; ASCII passes through
-const toFullPinyin = (name) =>
-  normalize(pinyin(name, { toneType: 'none', type: 'array' }).join(''))
-
-// Initials: 南方姑娘 → nfgn
-const toInitials = (name) =>
-  normalize(
-    pinyin(name, { pattern: 'first', toneType: 'none', type: 'array' }).join('')
-  )
+// toFullPinyin / toInitials live in lib/text.mjs — the recommender
+// needs the identical notion of "same title" to dedupe candidates
+// against the library.
 
 const listImages = (dir) =>
   fs
@@ -134,6 +131,11 @@ function scanCategory({ key, label }) {
           ? meta.title.trim()
           : songName
 
+      // Where the sheet was imported from, when it was imported from a
+      // page. Re-validated on the way out: meta.json is hand-editable,
+      // and this ends up as an href on the song page.
+      const source = normalizeSongSource(meta.source)
+
       // meta.versionOrder pins the display order: listed names first
       // (in that order), unlisted ones after, natural-sorted. The
       // first version doubles as cover / default open for songs
@@ -158,8 +160,18 @@ function scanCategory({ key, label }) {
         0
       )
 
+      // When it entered the library — the 按添加时间 sort key
+      let dirStat = null
+      try {
+        dirStat = fs.statSync(songDir)
+      } catch {
+        // vanished mid-scan; resolveAddedAt sorts it last
+      }
+      const addedAt = resolveAddedAt(meta, dirStat)
+
       return {
         rev,
+        addedAt,
         name: songName, // directory name — identity / URL slug
         title, // human-facing name (meta.title || songName)
         owner, // 角色 — whose collection this song belongs to
@@ -172,6 +184,7 @@ function scanCategory({ key, label }) {
         artist,
         artistPinyin: artist ? toFullPinyin(artist) : '',
         artistInitials: artist ? toInitials(artist) : '',
+        source, // { site, url } | null — original page, when known
         pages,
         versions,
       }

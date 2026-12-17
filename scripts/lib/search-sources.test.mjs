@@ -137,11 +137,30 @@ test('isAllowedThumbHost: 站外/伪装域名拦截', () => {
 // ------------------------------------------------------------
 // Source resolution (filter whitelist)
 // ------------------------------------------------------------
-const ALL = SOURCE_LIST.filter((s) => s.searchable).map((s) => s.id)
+const DEFAULT_ON = SOURCE_LIST.filter((s) => s.searchable && !s.optIn).map((s) => s.id)
 
-test('无请求 → 所有可搜索源', () => {
-  assert.deepEqual(resolveSearchableSources(undefined), ALL)
-  assert.deepEqual(resolveSearchableSources([]), ALL)
+test('无请求 → 默认开启的可搜索源（不含 opt-in 源）', () => {
+  assert.deepEqual(resolveSearchableSources(undefined), DEFAULT_ON)
+  assert.deepEqual(resolveSearchableSources([]), DEFAULT_ON)
+  assert.ok(!DEFAULT_ON.includes('yopu'))
+})
+
+test('opt-in 源点名了就跑——默认关不等于关得死', () => {
+  assert.deepEqual(resolveSearchableSources(['yopu']), ['yopu'])
+  assert.ok(resolveSearchableSources(['yopu', 'jitashe']).includes('yopu'))
+})
+
+test('有谱么在源目录里，带着"为什么默认关"的说明', () => {
+  const yopu = SOURCE_LIST.find((s) => s.id === 'yopu')
+  assert.ok(yopu)
+  assert.equal(yopu.searchable, true)
+  assert.equal(yopu.free, true)
+  assert.equal(yopu.optIn, true)
+  assert.ok(yopu.note && yopu.note.length > 0)
+  // Every other source stays implicitly on — opt-in is the exception.
+  for (const s of SOURCE_LIST.filter((x) => x.searchable && x.id !== 'yopu')) {
+    assert.equal(s.optIn, false, `${s.id} 不该是 opt-in`)
+  }
 })
 
 test('子集 → 只跑请求内的源', () => {
@@ -161,4 +180,60 @@ test('新增免费源入列：绵羊乐谱 + 吉他园地', () => {
     assert.equal(s.searchable, true)
     assert.ok(resolveSearchableSources([id]).includes(id))
   }
+})
+
+// ------------------------------------------------------------
+// Incremental search: ticking a source on mid-search fetches only that
+// source and ranks it together with the rows already on screen.
+// ------------------------------------------------------------
+import { sanitizeCarriedRows, combineRows } from './search-sources.mjs'
+
+const row = (sourceId, pageUrl, extra = {}) => ({
+  site: 'x',
+  sourceId,
+  free: true,
+  title: `t-${pageUrl}`,
+  pageUrl,
+  thumbnail: null,
+  ...extra,
+})
+
+test('sanitizeCarriedRows: 非数组 → []', () => {
+  assert.deepEqual(sanitizeCarriedRows(undefined), [])
+  assert.deepEqual(sanitizeCarriedRows({}), [])
+})
+
+test('sanitizeCarriedRows: 丢掉未知谱源和缺字段的行，站名/付费以目录为准', () => {
+  const out = sanitizeCarriedRows([
+    row('jitashe', 'https://www.jitashe.org/tab/1/', { site: '伪造', free: false, song: '晴天' }),
+    row('nope', 'https://a/'),
+    { sourceId: 'jitashe', title: 'no url' },
+    'junk',
+  ])
+  assert.equal(out.length, 1)
+  assert.equal(out[0].site, '吉他社')
+  assert.equal(out[0].free, true)
+  assert.equal(out[0].song, '晴天')
+})
+
+test('sanitizeCarriedRows: 丢弃非字符串的可选字段', () => {
+  const [r] = sanitizeCarriedRows([
+    row('jitashe', 'https://www.jitashe.org/tab/1/', { song: 1, artist: {}, confidence: 'x', thumbnail: 5 }),
+  ])
+  assert.equal(r.song, undefined)
+  assert.equal(r.artist, undefined)
+  assert.equal(r.confidence, undefined)
+  assert.equal(r.thumbnail, null)
+})
+
+test('sanitizeCarriedRows: 数量有上限', () => {
+  const many = Array.from({ length: 500 }, (_, i) => row('jitashe', `https://www.jitashe.org/tab/${i}/`))
+  assert.ok(sanitizeCarriedRows(many).length <= 100)
+})
+
+test('combineRows: 新搜的谱源替换它的旧行，其余保留，按 pageUrl 去重', () => {
+  const carried = [row('jitashe', 'a'), row('yopu', 'old-y'), row('echangwang', 'b')]
+  const fresh = [row('yopu', 'new-y'), row('yopu', 'a')]
+  const out = combineRows(carried, fresh, ['yopu'])
+  assert.deepEqual(out.map((r) => r.pageUrl), ['a', 'b', 'new-y'])
 })

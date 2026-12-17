@@ -5,6 +5,14 @@ import Link from 'next/link'
 import type { Manifest, Song } from '@/lib/manifest'
 import { coverUrl, pageCount } from '@/lib/songMedia'
 import { useOwner } from '@/lib/ownerContext'
+import {
+  readBrowseState,
+  reconcileBrowseState,
+  writeBrowseState,
+  type BrowseState,
+} from '@/lib/browseState'
+import { useRestoreEffect } from '@/lib/useRestoreEffect'
+import { orderSongs, type SongSort } from '@/lib/songOrder'
 
 // ============================================================
 // Song browser — thumbnail card grid with category tabs and
@@ -36,19 +44,63 @@ function matches(song: Song, query: string): boolean {
 }
 
 export default function SongList({ manifest }: { manifest: Manifest }) {
-  const [category, setCategory] = useState(
-    manifest.categories[0]?.key ?? 'strumming'
-  )
+  const firstCategory = manifest.categories[0]?.key ?? 'strumming'
+
+  // Defaults are deterministic so the server HTML and the first client
+  // render agree; the remembered filters are applied on mount below.
+  const [category, setCategory] = useState(firstCategory)
   const [query, setQuery] = useState('')
   const [artistFilter, setArtistFilter] = useState<string | null>(null)
+  const [sort, setSort] = useState<SongSort>('title')
   const [isNarrow, setIsNarrow] = useState(false)
+  // The card just tapped — dimmed with 打开中 until the sheet replaces
+  // this page (a slow network can take a few seconds to get there)
+  const [opening, setOpening] = useState<string | null>(null)
+  // A navigation that never lands (offline, back pressed mid-flight)
+  // must not leave the card dimmed for good
+  useEffect(() => {
+    if (!opening) return
+    const clear = () => setOpening(null)
+    const timer = setTimeout(clear, 20_000)
+    window.addEventListener('pageshow', clear)
+    window.addEventListener('popstate', clear)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('pageshow', clear)
+      window.removeEventListener('popstate', clear)
+    }
+  }, [opening])
 
   // owner === null → 全部 (all roles). Shared via context so the picker
   // ("随便弹") follows the same role, the default lands on the primary role,
   // and the choice survives navigating into a sheet and back.
-  const { owner, setOwner } = useOwner()
+  //
+  // 多角色展示默认关着（朋友来了才打开）：关着时 rolesOn === false，角色栏
+  // 整条不出现，owner 恒为主角色 —— 见 ownerContext。
+  const { owner, setOwner, rolesOn, setRolesOn, canUseRoles } = useOwner()
   const owners = manifest.owners ?? []
-  const showOwnerFilter = owners.length > 1
+  const showOwnerFilter = rolesOn && owners.length > 1
+
+  // Opening a sheet and coming back remounts this component with the
+  // defaults above — the last category / artist / search go back in here,
+  // before the first paint so the grid never flashes the whole library.
+  useRestoreEffect(() => {
+    const restored = reconcileBrowseState(
+      readBrowseState(),
+      manifest,
+      firstCategory
+    )
+    setCategory(restored.category)
+    setArtistFilter(restored.artist)
+    setQuery(restored.query)
+    setSort(restored.sort)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Every filter change goes through one of the pick*/clear helpers below,
+  // so the stored snapshot can't drift away from what's on screen.
+  const persist = (patch: Partial<BrowseState>) =>
+    writeBrowseState({ category, artist: artistFilter, query, sort, ...patch })
 
   // Placeholder copy can't respond to breakpoints in CSS — track it here
   useEffect(() => {
@@ -75,11 +127,47 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
   const pickCategory = (key: string) => {
     setCategory(key)
     setArtistFilter(null) // the filter belongs to the old category's list
+    persist({ category: key, artist: null })
   }
 
   const pickOwner = (next: string | null) => {
-    setOwner(next)
+    setOwner(next) // the role persists itself, in ownerContext
     setArtistFilter(null) // artists differ per owner; drop the stale pick
+    persist({ artist: null })
+  }
+
+  // 打开不动别的筛选（视图本来就停在主角色，开了也没变）；关掉等于把角色
+  // 拨回主角色，此时选中的歌手可能只属于别人的谱，得跟着清掉。
+  const toggleRoles = (on: boolean) => {
+    setRolesOn(on)
+    if (!on) {
+      setArtistFilter(null)
+      persist({ artist: null })
+    }
+  }
+
+  const pickArtist = (next: string | null) => {
+    setArtistFilter(next)
+    persist({ artist: next })
+  }
+
+  // 按歌名 ⇄ 按添加时间（最新在前）— one quiet toggle, remembered like
+  // the other filters so a batch of imports stays on top across visits.
+  const toggleSort = () => {
+    const next: SongSort = sort === 'added' ? 'title' : 'added'
+    setSort(next)
+    persist({ sort: next })
+  }
+
+  const changeQuery = (next: string) => {
+    setQuery(next)
+    persist({ query: next })
+  }
+
+  const clearFilters = () => {
+    setQuery('')
+    setArtistFilter(null)
+    persist({ query: '', artist: null })
   }
 
   // Count per category, scoped to the selected owner — the tab badges
@@ -90,19 +178,22 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
 
   const visible = useMemo(
     () =>
-      manifest.songs.filter(
-        (s) =>
-          s.category === category &&
-          (!owner || s.owner === owner) &&
-          (!artistFilter || s.artist === artistFilter) &&
-          matches(s, query)
+      orderSongs(
+        manifest.songs.filter(
+          (s) =>
+            s.category === category &&
+            (!owner || s.owner === owner) &&
+            (!artistFilter || s.artist === artistFilter) &&
+            matches(s, query)
+        ),
+        sort
       ),
-    [manifest.songs, category, owner, artistFilter, query]
+    [manifest.songs, category, owner, artistFilter, query, sort]
   )
 
   return (
     <div>
-      {/* 分角色 — whose collection. Only when the library is shared. */}
+      {/* 分角色 — whose collection. 只在「朋友模式」打开时出现（默认关）。 */}
       {showOwnerFilter && (
         <div className="mb-5 flex items-center gap-2 overflow-x-auto pb-0.5">
           <span className="shrink-0 text-xs text-stone-500">角色</span>
@@ -131,6 +222,14 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
               }
             )}
           </div>
+          {/* 朋友走了就收起来 —— 回到只有主角色的默认视图 */}
+          <button
+            onClick={() => toggleRoles(false)}
+            title="收起角色，只看自己的谱"
+            className="shrink-0 rounded-full border border-stone-800 px-2.5 py-1 text-xs text-stone-500 transition-colors hover:border-stone-600 hover:text-stone-200"
+          >
+            收起
+          </button>
         </div>
       )}
 
@@ -149,7 +248,7 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
         <input
           type="search"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => changeQuery(e.target.value)}
           placeholder={
             isNarrow
               ? '搜歌名 / 歌手 / 拼音'
@@ -185,30 +284,62 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
           })}
         </div>
 
-        {/* Only when a filter narrows the list — quiet otherwise */}
-        {(query.trim() || artistFilter) && (
-          <p className="flex shrink-0 items-center gap-2 text-xs text-stone-500">
-            找到
-            <span className="font-tuner text-amber-400/90">{visible.length}</span>
-            首
+        {/* 右端两件事：打开多角色的入口，和筛选结果反馈。装在同一个容器里，
+            于是任一件缺席时另一件仍然靠右，不会被 justify-between 甩到中间。 */}
+        <div className="flex shrink-0 items-center gap-2">
+          {/* 排序：默认按歌名；点亮后最新添加的排最前 */}
+          <button
+            onClick={toggleSort}
+            aria-pressed={sort === 'added'}
+            title={sort === 'added' ? '正在按添加时间排（最新在前），点一下改回按歌名' : '按添加时间排，最新的在前'}
+            className={`shrink-0 rounded-full border px-2.5 py-1 text-xs transition-colors ${
+              sort === 'added'
+                ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                : 'border-stone-800 text-stone-500 hover:border-stone-600 hover:text-stone-200'
+            }`}
+          >
+            <span aria-hidden>🕒</span>
+            <span className="ml-1">最新</span>
+          </button>
+
+          {/* 打开多角色展示的入口。库里不止一个角色才有意义，且只在关着时
+              露面——开着的时候角色栏本身就是状态，收起按钮也在那条上。
+              一枚安静的小按钮，不占一整行。 */}
+          {canUseRoles && !rolesOn && (
             <button
-              onClick={() => {
-                setQuery('')
-                setArtistFilter(null)
-              }}
-              className="rounded-full border border-stone-800 px-2 py-0.5 text-stone-400 transition-colors hover:border-stone-600 hover:text-stone-100"
+              onClick={() => toggleRoles(true)}
+              title="朋友来了——显示其他人的谱"
+              className="shrink-0 rounded-full border border-stone-800 px-2.5 py-1 text-xs text-stone-500 transition-colors hover:border-stone-600 hover:text-stone-200"
             >
-              清除
+              <span aria-hidden>👥</span>
+              <span className="ml-1 hidden sm:inline">角色</span>
             </button>
-          </p>
-        )}
+          )}
+
+          {/* Only when a filter narrows the list — quiet otherwise */}
+          {(query.trim() || artistFilter) && (
+            <p className="flex shrink-0 items-center gap-2 text-xs text-stone-500">
+              找到
+              <span className="font-tuner text-amber-400/90">
+                {visible.length}
+              </span>
+              首
+              <button
+                onClick={clearFilters}
+                className="rounded-full border border-stone-800 px-2 py-0.5 text-stone-400 transition-colors hover:border-stone-600 hover:text-stone-100"
+              >
+                清除
+              </button>
+            </p>
+          )}
+        </div>
       </div>
 
       {/* Artist filter — only when this category has tagged songs */}
       {artists.length > 0 && (
         <div className="mb-6 flex gap-1.5 overflow-x-auto pb-1 [mask-image:linear-gradient(to_right,black_calc(100%-2.5rem),transparent)]">
           <button
-            onClick={() => setArtistFilter(null)}
+            onClick={() => pickArtist(null)}
             className={`shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
               artistFilter === null
                 ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
@@ -222,7 +353,7 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
             return (
               <button
                 key={artist}
-                onClick={() => setArtistFilter(active ? null : artist)}
+                onClick={() => pickArtist(active ? null : artist)}
                 className={`shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
                   active
                     ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
@@ -255,10 +386,7 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
           )}
           {(query.trim() || artistFilter) && (
             <button
-              onClick={() => {
-                setQuery('')
-                setArtistFilter(null)
-              }}
+              onClick={clearFilters}
               className="mt-5 rounded-full border border-stone-700 px-4 py-1.5 text-sm text-stone-300 transition-colors hover:border-amber-500/50 hover:text-amber-300"
             >
               清空筛选
@@ -281,6 +409,11 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
               >
                 <Link
                   href={`/song/${song.category}/${enc(song.name)}`}
+                  onClick={(e) => {
+                    if (!(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
+                      setOpening(`${song.category}/${song.name}`)
+                    }
+                  }}
                   className="group block overflow-hidden rounded-xl border border-stone-800 bg-gradient-to-b from-stone-900/70 to-stone-900/40 transition-all duration-200 hover:-translate-y-0.5 hover:border-amber-500/40 hover:shadow-lg hover:shadow-amber-950/30 active:scale-[0.985] active:duration-75"
                 >
                   {/* Paper-toned placeholder shows through while lazy covers load */}
@@ -290,7 +423,10 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
                       <img
                         src={cover}
                         alt={song.title}
+                        // Off-screen covers wait until scrolled near; the
+                        // thumb variant keeps each one ~30 KB, not ~275 KB
                         loading="lazy"
+                        decoding="async"
                         className="h-full w-full bg-white object-cover object-top transition-transform duration-300 group-hover:scale-[1.03]"
                       />
                     ) : (
@@ -304,6 +440,14 @@ export default function SongList({ manifest }: { manifest: Manifest }) {
                     <span className="font-tuner absolute right-1.5 top-1.5 rounded-md bg-black/65 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
                       {pageCount(song)}页
                     </span>
+                    {opening === `${song.category}/${song.name}` && (
+                      <span className="absolute inset-0 flex items-center justify-center bg-stone-950/45 backdrop-blur-[1px]">
+                        <span className="flex items-center gap-1.5 rounded-full bg-stone-950/85 px-3 py-1.5 text-xs text-amber-300">
+                          <span className="h-3 w-3 animate-spin rounded-full border-2 border-amber-400/30 border-t-amber-400" />
+                          打开中
+                        </span>
+                      </span>
+                    )}
                     {/* Whose collection — only in the 全部 (all-roles) view */}
                     {showOwnerFilter && owner === null && (
                       <span className="absolute left-1.5 top-1.5 rounded-md bg-amber-500/85 px-1.5 py-0.5 text-[11px] font-medium text-stone-950 backdrop-blur-sm">

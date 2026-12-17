@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd 用户级定时任务：每周一 09:00 刷新「找新歌」。
+  安装见 deploy/README.md。占位符 __NODE__ / __NODE_DIR__ / __REPO__ 需替换。
+
+  为什么是定时而不是等人点：
+    刷新要连网易云，一跑几十秒，放在网页请求里不合适；而它的数据一旦过期
+    就会静默地端出上个月的菜——面板只会说「17 天前更新」，不会说「你该刷新了」。
+    定时跑一次，面板负责把结果（含失败）显示出来，是唯一不需要人记事的组合。
+
+  为什么是每周而不是每天：
+    候选来自「周榜 + 总榜 + 红心」，周榜本身就是周粒度；每天跑一次只是把
+    同一批歌重算一遍，白白多花网易云调用和分类 token。
+
+  失败怎么办：
+    每次运行都会写 data/reco-status.json（成功/失败/错误原因），网页面板
+    读它。网易云 cookie 过期是必然事件，届时面板会直接提示重新扫码，
+    而不是继续显示陈旧结果。
+
+  RunAtLoad 故意为 false：装上去不该立刻拉一次网络请求。
+  想立刻验证：launchctl kickstart -k gui/$(id -u)/com.tabstand.recommend
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.tabstand.recommend</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>scripts/recommend.mjs</string>
+    <string>--trigger</string>
+    <string>launchd</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- OPENROUTER_API_KEY 不写在这里：脚本自己读 __REPO__/.env.local
+         （见 scripts/lib/env.mjs），密钥只存在那一个文件里。 -->
+    <key>PATH</key>
+    <string>__NODE_DIR__:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <!-- 每周一 09:00。机器当时在睡觉的话，launchd 会在唤醒后补跑一次。 -->
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key>
+    <integer>1</integer>
+    <key>Hour</key>
+    <integer>9</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>StandardOutPath</key>
+  <string>__REPO__/data/logs/recommend.log</string>
+  <key>StandardErrorPath</key>
+  <string>__REPO__/data/logs/recommend.log</string>
+</dict>
+</plist>

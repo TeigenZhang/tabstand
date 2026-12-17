@@ -19,6 +19,8 @@
 import iconv from 'iconv-lite'
 import { fetchPage } from './grab-core.mjs'
 import { parseTabTitle } from './parse-title.mjs'
+import { parseQuery, rankResults } from './search-rank.mjs'
+import { searchYopu } from './yopu.mjs'
 
 // GBK percent-encoding for echangwang (its search rejects UTF-8)
 const gbkQuery = (q) =>
@@ -34,6 +36,19 @@ const PER_SITE_LIMIT = 8
 // aborted and reported as "超时" instead of stalling the whole search
 // (Promise.all waits for the slowest source).
 const SEARCH_TIMEOUT_MS = 5000
+
+// DedeCMS sites (易唱网, 绵羊乐谱) guard search with a SITE-WIDE lock —
+// one lock file for every visitor — and answer a search inside the
+// window with a "搜索时间间隔为N秒" notice page, which parses to zero
+// rows. Fanning variants out at such a site means all but one of them
+// hit the lock, so those sources get a single query, and a notice is
+// waited out and retried once rather than read as "nothing found".
+const lockSeconds = (html) => {
+  const m = /搜索时间间隔为(\d+)秒/.exec(html)
+  return m ? Number(m[1]) : 0
+}
+const LOCK_GRACE_MS = 300
+const LOCK_WAIT_MAX_S = 10
 
 // Absolutize a (possibly relative) URL against a site base
 const abs = (base, u) => {
@@ -142,6 +157,26 @@ export function parseJitahome(html) {
 // ------------------------------------------------------------
 const SOURCES = [
   {
+    // 有谱么 — the one source that isn't scraped for images. It answers
+    // with the sheet as DATA (chords anchored into the lyrics), which
+    // this repo renders into its own pages, so an import from here is
+    // 2–3 typeset pages with the lyrics and the chord positions
+    // intact. `fetchRows` marks the JSON path: no HTML, no parse().
+    //
+    // `optIn`: what it gives you is a chord/lyric chart — no tab, no
+    // intro riff written out — which is a different, thinner thing than
+    // the scans the other sources return. Good when it's what you want,
+    // noise in the result list when it isn't, so it only runs when it
+    // is asked for by name.
+    id: 'yopu',
+    site: '有谱么',
+    free: true,
+    searchable: true,
+    optIn: true,
+    note: '只有和弦 + 歌词，没有六线谱',
+    fetchRows: (query, { dispatcher, signal }) => searchYopu(query, { dispatcher, signal }),
+  },
+  {
     id: 'jitashe',
     site: '吉他社',
     free: true,
@@ -156,6 +191,8 @@ const SOURCES = [
     searchable: true,
     searchUrl: (q) => `http://www.echangwang.com/plus/search.php?q=${gbkQuery(q)}`,
     parse: parseEchangwang,
+    singleQuery: true,
+    searchLock: lockSeconds,
   },
   {
     id: 'shaomingyang',
@@ -165,6 +202,8 @@ const SOURCES = [
     searchUrl: (q) =>
       `http://www.shaomingyang.com/plus/search.php?q=${encodeURIComponent(q)}&kwtype=0`,
     parse: parseShaomingyang,
+    singleQuery: true,
+    searchLock: lockSeconds,
   },
   {
     // 吉他园地 — its GET /search?key= silently ignores the keyword and
@@ -178,6 +217,9 @@ const SOURCES = [
     searchUrl: () => 'https://www.jitahome.com/search',
     body: (q) => `key=${encodeURIComponent(q)}`,
     parse: parseJitahome,
+    // Answers a search with no hits as HTTP 404 — an empty result, not
+    // an outage, so the UI shouldn't say 吉他园地 failed.
+    emptyOn404: true,
   },
   {
     id: 'jitabang',
@@ -200,13 +242,18 @@ const SOURCES = [
 
 // Public, UI-facing source catalogue (no functions). Drives the source
 // filter chips and external-search entries.
-export const SOURCE_LIST = SOURCES.map(({ id, site, free, searchable, external }) => ({
-  id,
-  site,
-  free,
-  searchable,
-  external: external ?? null,
-}))
+export const SOURCE_LIST = SOURCES.map(
+  ({ id, site, free, searchable, external, optIn, note }) => ({
+    id,
+    site,
+    free,
+    searchable,
+    external: external ?? null,
+    // Off unless the user turns it on; the note says why.
+    optIn: optIn ?? false,
+    note: note ?? null,
+  })
+)
 
 // Hosts the thumbnail/preview proxy (/api/import/thumb) is allowed to
 // fetch from. Suffix-matched against the registrable domain so CDN
@@ -221,7 +268,10 @@ export const THUMB_HOST_SUFFIXES = [
   'jitahome.com',
   'jitashe.org',
   'echangwang.com',
+  'yopu.co', // 有谱么 — allowlisted for the preview path, which renders
+  'yoopu.me', //   the sheet locally rather than proxying a remote image
   'hdslb.com', // bilibili article images (preview path)
+  'music.126.net', // 网易云 album art (找新歌 recommendation covers)
 ]
 
 export function isAllowedThumbHost(rawUrl) {
@@ -235,16 +285,19 @@ export function isAllowedThumbHost(rawUrl) {
 }
 
 // Resolve a requested id list to the searchable source ids that will
-// actually run: no/empty request → all searchable; unknown ids and
-// non-searchable ids are dropped. Pure, so it's unit-tested.
+// actually run: no/empty request → every searchable source EXCEPT the
+// opt-in ones; unknown ids and non-searchable ids are dropped. An
+// opt-in source named explicitly does run — "opt-in" means it is never
+// picked up implicitly, not that it is hard to reach. Pure, so it's
+// unit-tested.
 export function resolveSearchableSources(ids) {
   const requested = Array.isArray(ids) && ids.length > 0 ? ids : null
-  return SOURCES.filter(
-    (s) => s.searchable && (!requested || requested.includes(s.id))
+  return SOURCES.filter((s) =>
+    s.searchable && (requested ? requested.includes(s.id) : !s.optIn)
   ).map((s) => s.id)
 }
 
-// Dedup by pageUrl, cap per site
+// Dedup by pageUrl, first occurrence wins
 function dedupe(results) {
   const seen = new Set()
   const out = []
@@ -252,9 +305,67 @@ function dedupe(results) {
     if (!r.pageUrl || seen.has(r.pageUrl)) continue
     seen.add(r.pageUrl)
     out.push(r)
-    if (out.length >= PER_SITE_LIMIT) break
   }
   return out
+}
+
+// ------------------------------------------------------------
+// Incremental search. Ticking a source on while results are showing
+// fetches ONLY that source; the rows already on screen come back as
+// `carry` so everything is ranked as one list. Carried rows are
+// client input: only catalogue sources pass, and site/free are
+// re-read from the catalogue rather than trusted. A carried row is
+// only ever ranked and echoed back — picking one still goes through
+// the scrape allowlist like any other URL.
+// ------------------------------------------------------------
+const MAX_CARRIED_ROWS = 100
+
+const optionalString = (v) => (typeof v === 'string' ? v : undefined)
+
+export function sanitizeCarriedRows(rows) {
+  if (!Array.isArray(rows)) return []
+  const catalogue = new Map(SOURCES.filter((s) => s.searchable).map((s) => [s.id, s]))
+  return rows
+    .slice(0, MAX_CARRIED_ROWS)
+    .filter(
+      (r) =>
+        r && typeof r === 'object' && catalogue.has(r.sourceId) &&
+        typeof r.pageUrl === 'string' && r.pageUrl &&
+        typeof r.title === 'string'
+    )
+    .map((r) => {
+      const source = catalogue.get(r.sourceId)
+      return {
+        site: source.site,
+        sourceId: source.id,
+        free: source.free,
+        title: r.title,
+        pageUrl: r.pageUrl,
+        thumbnail: optionalString(r.thumbnail) ?? null,
+        song: optionalString(r.song),
+        artist: optionalString(r.artist),
+        confidence: typeof r.confidence === 'number' ? r.confidence : undefined,
+      }
+    })
+}
+
+// Carried rows minus the sources being searched afresh (their new rows
+// replace them), then the fresh rows; first occurrence of a pageUrl wins.
+export function combineRows(carried, fresh, searchedIds) {
+  const searched = new Set(searchedIds)
+  return dedupe([...carried.filter((r) => !searched.has(r.sourceId)), ...fresh])
+}
+
+// Keep the best PER_SITE_LIMIT rows of each site. Applied AFTER ranking:
+// capping in arrival order let a noisy variant's rows fill a site's
+// quota before the variant that actually named the song got a slot.
+function capPerSite(ranked) {
+  const kept = new Map()
+  return ranked.filter((r) => {
+    const n = kept.get(r.site) || 0
+    kept.set(r.site, n + 1)
+    return n < PER_SITE_LIMIT
+  })
 }
 
 // Common artists, longest first so "五月天" matches before a shorter
@@ -273,42 +384,35 @@ export const ARTISTS = [
 // Capped at MAX_VARIANTS so a long, many-word query can't fan out
 // into an unbounded burst of outbound requests (which would get the
 // server rate-limited by the source sites).
-// Split a no-space "歌手歌名" query by known-artist prefix
-function splitArtist(q) {
-  if (/\s/.test(q)) return null
-  const artist = ARTISTS.find(
-    (a) => q.toLowerCase().startsWith(a.toLowerCase()) && q.length > a.length
-  )
-  return artist ? { artist, song: q.slice(artist.length).trim() } : null
-}
-
-// The meaningful terms of a query, for relevance scoring
-function keywords(q) {
-  const split = splitArtist(q)
-  if (split) return [split.artist, split.song].filter((t) => t.length >= 2)
-  return q.split(/\s+/).filter((t) => t.length >= 2)
-}
-
+//
+// The artist alone is never sent: "赵雷" returns every 赵雷 song and
+// none of them is the one asked for. With an artist recognised, the
+// variants are the query as typed, the spaced "歌手 歌名" (AND-matching
+// sources like jitabang) and the bare song (everything else).
 const MAX_VARIANTS = 4
-function queryVariants(raw) {
-  const q = raw.trim()
+export function queryVariants(raw, knownArtists = ARTISTS) {
+  const q = raw.trim().replace(/\s+/g, ' ')
   const variants = [q]
   const add = (v) => {
     if (v && v.length >= 2 && !variants.includes(v)) variants.push(v)
   }
 
-  // No-space "歌手歌名" → feed the spaced form (for AND-matching
-  // sources like jitabang) and the bare song name (for the rest).
-  const split = splitArtist(q)
-  if (split) {
-    add(`${split.artist} ${split.song}`)
-    add(split.song)
+  const { song, artist } = parseQuery(q, knownArtists)
+  if (artist) {
+    add(`${artist} ${song}`)
+    add(song)
+  } else {
+    // Unrecognised words — each alone may be the song name that hits
+    for (const token of q.split(' ')) add(token)
   }
-
-  // Whitespace tokens on their own (the song name alone usually hits)
-  for (const token of q.split(/\s+/)) add(token)
-
   return variants.slice(0, MAX_VARIANTS)
+}
+
+// The one query a single-query source gets: the song name, since these
+// sites match titles and a title rarely spells "歌手 歌名" together
+export function singleVariant(raw, knownArtists = ARTISTS) {
+  const { song } = parseQuery(raw, knownArtists)
+  return song.length >= 2 ? song : raw.trim()
 }
 
 // ------------------------------------------------------------
@@ -318,25 +422,51 @@ function queryVariants(raw) {
 // timeout) yields { ok:false, error } + [] instead of throwing, so one
 // bad source never sinks the whole search.
 // ------------------------------------------------------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// One HTML search request, with the source's quirks applied: POST body,
+// 404-means-empty, and waiting out a DedeCMS search lock once.
+async function fetchVariant(source, v, dispatcher, retried = false) {
+  const post = source.method === 'POST'
+  let html
+  try {
+    ;({ html } = await fetchPage(source.searchUrl(v), dispatcher, {
+      signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
+      ...(post
+        ? {
+            method: 'POST',
+            body: source.body(v),
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          }
+        : {}),
+    }))
+  } catch (error) {
+    if (source.emptyOn404 && error?.status === 404) return []
+    throw error
+  }
+  const wait = source.searchLock?.(html) ?? 0
+  if (wait > 0) {
+    if (retried || wait > LOCK_WAIT_MAX_S) throw new Error('搜索太频繁，稍后再试')
+    await sleep(wait * 1000 + LOCK_GRACE_MS)
+    return fetchVariant(source, v, dispatcher, true)
+  }
+  return source.parse(html)
+}
+
 async function searchSite(source, variants, query, dispatcher, knownArtists) {
   const status = { id: source.id, site: source.site, free: source.free, ok: false, count: 0 }
   // Variants are independent — a single variant 404/timeout shouldn't
   // drop the whole source, so settle them individually.
   // POST sources (吉他园地…) send the query in a urlencoded form body;
   // GET sources put it in the URL. searchUrl(v) is the endpoint either way.
-  const post = source.method === 'POST'
+  // A JSON source (有谱么) returns parsed rows straight from its API;
+  // an HTML source is fetched and regex-parsed. Everything after this
+  // — timeout accounting, dedupe, prefill, ranking — is shared.
   const settled = await Promise.allSettled(
-    variants.map((v) =>
-      fetchPage(source.searchUrl(v), dispatcher, {
-        signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-        ...(post
-          ? {
-              method: 'POST',
-              body: source.body(v),
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            }
-          : {}),
-      }).then((r) => r.html)
+    (source.singleQuery ? [singleVariant(query, knownArtists)] : variants).map((v) =>
+      source.fetchRows
+        ? source.fetchRows(v, { dispatcher, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) })
+        : fetchVariant(source, v, dispatcher)
     )
   )
   const pages = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value)
@@ -347,20 +477,22 @@ async function searchSite(source, variants, query, dispatcher, knownArtists) {
     return { status, rows: [] }
   }
 
-  const rows = dedupe(pages.flatMap((html) => source.parse(html))).map((r) => {
-    const { song, artist, confidence } = parseTabTitle(r.title, { query, knownArtists })
+  const rows = dedupe(pages.flat()).map((r) => {
+    // A source that knows its own metadata (有谱么 ships title/artist as
+    // separate fields) keeps it; the rest have theirs guessed out of a
+    // page title, which is the only thing there is to go on.
+    const parsed = parseTabTitle(r.title, { query, knownArtists })
     return {
       ...r,
       site: source.site,
       sourceId: source.id,
       free: source.free,
-      song,
-      artist,
-      confidence,
+      song: r.song || parsed.song,
+      artist: r.artist || parsed.artist,
+      confidence: r.artist ? r.confidence ?? 1 : parsed.confidence,
     }
   })
   status.ok = true
-  status.count = rows.length
   return { status, rows }
 }
 
@@ -372,62 +504,42 @@ async function searchSite(source, variants, query, dispatcher, knownArtists) {
 // opts.sources  — stable ids to include (default: all searchable)
 // opts.libraryArtists — artists already in the local library, folded
 //                       into the prefill vocabulary
+// opts.category — shelf the import will land on (弹唱 vs 指弹 fit)
+// opts.siteCounts — { 站名: 入库次数 } from the library's recorded
+//                   sources, the learned site affinity
+// opts.carry   — rows already shown for this query (incremental add);
+//                 ranked together with the fresh ones
 // ------------------------------------------------------------
 export async function searchAll(query, dispatcher, opts = {}) {
-  const { sources, libraryArtists = [] } = opts
+  const { sources, libraryArtists = [], category, siteCounts, carry } = opts
   const selectedIds = resolveSearchableSources(sources)
   const selected = SOURCES.filter((s) => selectedIds.includes(s.id))
 
-  const variants = queryVariants(query)
   // Artist vocabulary = known-artist table ∪ local library artists.
-  // The query is passed to parseTabTitle separately (it derives the
-  // query's artist via ARTISTS); we deliberately DON'T fold raw query
-  // tokens in here, or the song name would pollute artist detection
-  // ("晴天" as a query token would get mis-read as an artist).
+  // We deliberately DON'T fold raw query tokens in here, or the song
+  // name would pollute artist detection ("晴天" as a query token would
+  // get mis-read as an artist).
   const knownArtists = Array.from(new Set([...ARTISTS, ...libraryArtists]))
+  const variants = queryVariants(query, knownArtists)
 
   const settled = await Promise.all(
     selected.map((source) => searchSite(source, variants, query, dispatcher, knownArtists))
   )
 
-  const sourceStatus = settled.map((s) => s.status)
-  const all = settled.flatMap((s) => s.rows)
-
-  // Dedupe across all sources/variants by page URL
-  const seen = new Set()
-  const merged = []
-  for (const r of all) {
-    if (!r.pageUrl || seen.has(r.pageUrl)) continue
-    seen.add(r.pageUrl)
-    merged.push(r)
-  }
-
-  // Ranking: relevance first (the right song matters most — a free
-  // wrong-artist match shouldn't bury the correct paywalled one, which
-  // is tagged so the user can choose), then free (prefer complete).
-  //
-  // Score works for single-word queries too (the old `terms.length > 1`
-  // guard left "晴天" unscored, so free-but-wrong results floated up):
-  //   +2  title contains a query term
-  //   +3  the parsed song name EQUALS a query term (exact song hit)
-  //   +1  title contains the whole query (collapsed)
-  const norm = (s) => s.toLowerCase().replace(/\s+/g, '')
-  const nq = norm(query.trim())
-  const terms = keywords(query.trim())
-  const score = (r) => {
-    let s = 0
-    for (const t of terms) {
-      if (r.title.includes(t)) s += 2
-      if (r.song && norm(r.song) === norm(t)) s += 3
-    }
-    if (nq && norm(r.title).includes(nq)) s += 1
-    return s
-  }
-  merged.forEach((r, i) => (r._i = i)) // stable tiebreak
-  merged.sort(
-    (a, b) => score(b) - score(a) || Number(b.free) - Number(a.free) || a._i - b._i
+  // Dedupe across sources (and any carried rows), rank (see
+  // search-rank.mjs), then cap per site
+  const merged = combineRows(
+    sanitizeCarriedRows(carry),
+    settled.flatMap((s) => s.rows),
+    selectedIds
   )
-  merged.forEach((r) => delete r._i)
+  const results = capPerSite(
+    rankResults(merged, { query, knownArtists, category, siteCounts })
+  )
 
-  return { results: merged, sources: sourceStatus }
+  const sourceStatus = settled.map(({ status }) => ({
+    ...status,
+    count: results.filter((r) => r.sourceId === status.id).length,
+  }))
+  return { results, sources: sourceStatus }
 }

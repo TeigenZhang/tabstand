@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  访客实例 — the read-only, single-角色 instance behind
+  https://<你的域名> （云服务器 nginx 反代 → Tailscale → 本机 :6061）.
+
+  Same repo, same build, same library/ as com.tabstand — only the two
+  TABSTAND_GUEST* variables differ, and they are what make this process
+  read-only and locked to one 角色 (src/lib/guest.ts). The local service
+  on :6060 is not touched by any of this and keeps every feature.
+
+  It still binds 127.0.0.1: the only way in is the reverse proxy, which
+  reaches it over Tailscale （tailscale serve --bg --tcp=6061 6061）.
+  Never bind 0.0.0.0 here.
+
+  安装 / 重启见 deploy/README.md。
+  验证边界：node scripts/guest-smoke.mjs —— 每次 build + 重启后都该跑一遍。
+  占位符 __NODE__ / __NODE_DIR__ / __REPO__ 需替换。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.tabstand.guest</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>node_modules/.bin/next</string>
+    <string>start</string>
+    <string>-H</string>
+    <string>127.0.0.1</string>
+    <string>-p</string>
+    <string>6061</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PORT</key>
+    <string>6061</string>
+    <key>NODE_ENV</key>
+    <string>production</string>
+
+    <!-- 只读。导入 / 编辑 / 找新歌 的路由在这个进程里一律 404
+         （src/middleware.ts 是允许清单，新增路由默认拒绝）。 -->
+    <key>TABSTAND_GUEST</key>
+    <string>1</string>
+
+    <!-- 锁死角色：谱库、随便弹、下一首、直接敲 URL、谱面图接口全部只认
+         这一个角色，别人的谱在这个进程里不存在。 -->
+    <key>TABSTAND_GUEST_OWNER</key>
+    <string>我</string>
+
+    <key>PATH</key>
+    <string>__NODE_DIR__:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__REPO__/deploy/tabstand-guest.log</string>
+  <key>StandardErrorPath</key>
+  <string>__REPO__/deploy/tabstand-guest.log</string>
+</dict>
+</plist>

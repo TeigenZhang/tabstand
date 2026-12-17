@@ -10,6 +10,7 @@
 // /read→/opus inline-JSON images, http→https redirects, lazy-load
 // attributes, Referer-based hotlink protection.
 // ============================================================
+import crypto from 'node:crypto'
 import path from 'node:path'
 import net from 'node:net'
 import dns from 'node:dns/promises'
@@ -30,7 +31,7 @@ const EXT_BY_TYPE = {
   'image/webp': '.webp',
 }
 
-const NOISE =
+export const NOISE =
   /logo|avatar|qrcode|thumbnail|titlepic|singer|\/block\/|\/static\/|head_portrait|\bbg\b/i
 
 // Paywall markers — many WP tab sites (jitabang, dapula…) hide the
@@ -47,42 +48,23 @@ function detectPaywall(html) {
   return PAYWALL.test(html)
 }
 
-// Drop scaled/derivative copies. echangwang serves several
-// re-encoded copies per page ("X.png" plus "X-50.png", "X-51.png");
-// when the un-suffixed base is also present, the suffixed one is a
-// copy.
+// A NOTE ON WHAT USED TO BE HERE
 //
-// SCOPED TO echangwang ONLY: on other sites "-2"/"-3" can be real
-// page numbers, so collapsing "X-2.png" because "X.png" exists would
-// silently drop pages. echangwang's real pages have distinct bases
-// (…342, …343), never X + X-2, so the rule is safe there.
-// Real host check — not a substring match, so "evil.com/?x=
-// echangwang.com" or "echangwang.com.evil.com" can't trip the rule
-// and drop a real page on some other site.
-function isEchangwangHost(url) {
-  try {
-    const h = new URL(url).hostname.toLowerCase()
-    return h === 'echangwang.com' || h.endsWith('.echangwang.com')
-  } catch {
-    return false
-  }
-}
-
-function dropScaledCopies(candidates, log) {
-  const urls = new Set(candidates.map((c) => c.url))
-  let dropped = 0
-  const kept = candidates.filter((c) => {
-    if (!isEchangwangHost(c.url)) return true
-    const m = c.url.match(/^(.*?)-\d+(\.[a-z]+)(?:[?#].*)?$/i)
-    if (m && urls.has(m[1] + m[2])) {
-      dropped++
-      return false
-    }
-    return true
-  })
-  if (dropped > 0) log(`已去重 ${dropped} 张缩放副本`)
-  return kept
-}
+// There was a rule that dropped "X-50.png" whenever "X.png" was also
+// on the page, scoped to echangwang, on the theory that the suffixed
+// files were re-encoded copies of the base. The theory was wrong, and
+// it cost real pages: one real tab on echangwang
+// publishes its four pages as A7.png / A7-50.png / A7-51.png / A8.png,
+// and the rule silently imported two of them.
+//
+// Three sampled pages, seven images, zero duplicates: on echangwang the
+// suffix is a page, not a scale. All four of that tab's images are
+// 1180×1810 with different byte lengths and visibly different music;
+// 4751's pair are both 1000×1413 and are page 1 and page 2.
+//
+// The replacement is below, in the download loop: identical BYTES are
+// dropped, and nothing else is. A guess about a filename can silently
+// delete half a song; a hash cannot.
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -228,7 +210,9 @@ export async function getDispatcher(proxy = process.env.GRAB_PROXY) {
 // ------------------------------------------------------------
 // Image URL extraction
 // ------------------------------------------------------------
-function extractImageCandidates(html, pageUrl) {
+// Exported for tests: the pure half of image discovery, where a
+// regression like the -50/-51 one is cheap to pin down.
+export function extractImageCandidates(html, pageUrl) {
   const seen = new Set()
   const candidates = []
   const imgTags = html.match(/<img\b[^>]*>/gi) ?? []
@@ -249,6 +233,65 @@ function extractImageCandidates(html, pageUrl) {
     }
   }
   return candidates
+}
+
+// ------------------------------------------------------------
+// Article-body scoping
+//
+// WHY: the alt-semantic rule ("keep the images whose alt names the song
+// or says 吉他谱") assumes the sheet is the labelled thing on the page.
+// On 绵羊乐谱 it is exactly inverted — DedeCMS writes that alt onto the
+// LIST thumbnails of other articles (侧栏/相关推荐/最新), while the sheet
+// itself is pasted into the body as a bare <img> with no alt at all. So
+// the rule threw the sheet away and kept the neighbours: a real
+// three-page tab imported two pages of two other songs and none of
+// its own.
+//
+// The fix is structural. An annotation can lie about which song an
+// image belongs to; a position in the document cannot. Scope to the
+// article body first, and let the alt rule sort out what is inside it.
+//
+// The container allowlist is deliberately short and literal: a wrong
+// container is worse than no container, and "no container" just keeps
+// the old whole-page behaviour (易唱网's table layout and 吉他社's forum
+// markup match nothing here and are untouched).
+// ------------------------------------------------------------
+const CONTENT_CONTAINER =
+  /<(article|div|section|main)\b[^>]*\b(?:class|id)\s*=\s*["'][^"']*\b(?:article-content|article_content|articlecontent|article-body|entry-content|post-content|content-article)\b[^"']*["'][^>]*>/i
+
+// Inner HTML of the first article-body container, or null when the page
+// has none. Depth-counts the same tag name so a nested <div> inside the
+// body can't close the region early.
+export function extractContentRegion(html) {
+  const open = CONTENT_CONTAINER.exec(html)
+  if (!open) return null
+  const tag = open[1].toLowerCase()
+  const start = open.index + open[0].length
+  const scan = new RegExp(`<${tag}\\b|</${tag}\\s*>`, 'gi')
+  scan.lastIndex = start
+  let depth = 1
+  let hit
+  while ((hit = scan.exec(html))) {
+    depth += hit[0][1] === '/' ? -1 : 1
+    if (depth === 0) return html.slice(start, hit.index)
+  }
+  return html.slice(start) // unclosed container — take everything after it
+}
+
+// What a tab page offers, narrowest first. BOTH lists come back because
+// structure alone isn't proof: 吉他园地 keeps its pages in a slider that
+// sits OUTSIDE its article-content div, so a caller that finds no real
+// sheet in `scoped` widens to `page` instead of failing. Structure
+// narrows the search; the pixels decide.
+export function sheetCandidates(html, pageUrl) {
+  const clean = (list) =>
+    list
+      .map((c) => ({ ...c, url: cleanBilibiliUrl(c.url) }))
+      .filter((c) => !NOISE.test(c.url))
+  const page = clean(extractImageCandidates(html, pageUrl))
+  const region = extractContentRegion(html)
+  const scoped = region ? clean(extractImageCandidates(region, pageUrl)) : []
+  return { scoped, page }
 }
 
 // Minimal PNG/JPEG/GIF header probing — avoids an image library
@@ -355,7 +398,10 @@ export async function fetchPage(url, dispatcher, { signal, method = 'GET', body,
     method,
     body,
   })
-  if (!res.ok) throw new Error(`页面请求失败：HTTP ${res.status}`)
+  if (!res.ok) {
+    // Carry the status so a caller can tell "no such page" from an outage
+    throw Object.assign(new Error(`页面请求失败：HTTP ${res.status}`), { status: res.status })
+  }
 
   const buf = Buffer.from(await res.arrayBuffer())
   let html = decodeBody(buf, res.headers.get('content-type'))
@@ -374,6 +420,27 @@ export async function fetchPage(url, dispatcher, { signal, method = 'GET', body,
     finalUrl = res2.url
   }
   return { html, finalUrl }
+}
+
+// Raw-bytes sibling of fetchPage, for sources that answer with an
+// opaque payload instead of HTML (yopu's sheet API returns shuffled,
+// brotli'd JSON). Same SSRF-guarded redirect handling; no decoding,
+// no charset sniffing — the caller owns the bytes.
+export async function fetchBytes(url, dispatcher, { signal, headers = {}, allowHost } = {}) {
+  const res = await safeFetch(url, {
+    headers: { 'User-Agent': UA, ...headers },
+    dispatcher,
+    signal,
+    allowHost,
+  })
+  if (!res.ok) throw new Error(`请求失败：HTTP ${res.status}`)
+  return {
+    buffer: Buffer.from(await res.arrayBuffer()),
+    contentType: res.headers.get('content-type') ?? '',
+    finalUrl: res.url,
+    // Sites with rolling sessions renew them here (see yopu-auth.mjs).
+    setCookies: res.headers.getSetCookie?.() ?? [],
+  }
 }
 
 async function downloadImage(url, referer, dispatcher, attempt = 1) {
@@ -401,6 +468,49 @@ async function downloadImage(url, referer, dispatcher, attempt = 1) {
   }
 }
 
+// SSRF: image srcs come from (attacker-controllable) page content, so
+// drop any that resolve to internal/reserved addresses before we point
+// the server at them. Concurrent — these are read-only checks.
+async function screenPublic(candidates, log) {
+  const verdicts = await Promise.all(candidates.map((c) => isPublicHttpUrl(c.url)))
+  const blocked = candidates.length - verdicts.filter(Boolean).length
+  if (blocked > 0) log(`已拦截 ${blocked} 个内网/非法图片地址`)
+  return candidates.filter((_, i) => verdicts[i])
+}
+
+// Download a candidate list and keep what actually IS a sheet: big
+// enough, tall enough, and not a byte-for-byte repeat of one we already
+// have. Byte identity, not filename shape — a page listing the same
+// file twice (bilibili's /watermark/ variants, a lazy-load src that
+// also appears as data-original) yields one copy; two different pages
+// yield two, whatever they happen to be called.
+async function downloadSheets(candidates, referer, dispatcher, log) {
+  const images = []
+  const seen = new Set()
+  let duplicates = 0
+  for (const { url: imgUrl } of candidates) {
+    try {
+      const result = await downloadImage(imgUrl, referer, dispatcher)
+      if (!result || result.data.length < MIN_IMAGE_KB * 1024) continue
+      const size = getImageSize(result.data)
+      if (size && size.height < MIN_SHEET_HEIGHT) continue
+      const digest = crypto.createHash('sha256').update(result.data).digest('hex')
+      if (seen.has(digest)) {
+        duplicates++
+        continue
+      }
+      seen.add(digest)
+      images.push({ data: result.data, ext: result.ext, ...(size ?? {}) })
+      log(`  ✓ ${images.length}${result.ext}${size ? ` ${size.width}×${size.height}` : ''}`)
+    } catch (error) {
+      log(`  ✗ ${imgUrl}：${error.message}`)
+    }
+    await sleep(POLITE_DELAY_MS)
+  }
+  if (duplicates > 0) log(`已去重 ${duplicates} 张字节完全相同的图`)
+  return images
+}
+
 // ------------------------------------------------------------
 // Public: collect sheet images from a page (no disk writes)
 //
@@ -409,13 +519,13 @@ async function downloadImage(url, referer, dispatcher, attempt = 1) {
 // ------------------------------------------------------------
 /**
  * @param {string} url
- * @param {{ name?: string, dispatcher?: any, onProgress?: (msg: string) => void }} [opts]
+ * @param {{ name?: string, dispatcher?: any, onProgress?: (msg: string) => void, page?: { html: string, finalUrl: string } }} [opts]
  * @returns {Promise<{ images: { data: Buffer, ext: string, width?: number, height?: number }[], finalUrl: string, title: string }>}
  */
-export async function collectSheetImages(url, { name = '', dispatcher, onProgress } = {}) {
+export async function collectSheetImages(url, { name = '', dispatcher, onProgress, page } = {}) {
   const log = onProgress ?? (() => {})
   await assertPublicHttpUrl(url) // SSRF: guard the page URL (CLI path too)
-  const { html, finalUrl } = await fetchPage(url, dispatcher)
+  const { html, finalUrl } = page ?? (await fetchPage(url, dispatcher))
   // Page <title> feeds artist/song prefill on the paste-URL path
   const pageTitle = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ?? ''
 
@@ -425,63 +535,60 @@ export async function collectSheetImages(url, { name = '', dispatcher, onProgres
     throw new Error('这首是付费谱（仅预览），抓不到完整谱。换免费来源试试（如吉他社）')
   }
 
-  let candidates
-  let semantic = false
+  const referer = isBilibiliArticle(url) ? 'https://www.bilibili.com' : finalUrl
+
+  // Alt semantics narrow a list only when they hit INSIDE it. They are
+  // no longer trusted to pick the sheet out of a whole page on their
+  // own — see the article-body note above for the page that proved why.
+  const narrow = (list) => {
+    const hits = list.filter(
+      (c) => (name && c.alt.includes(name)) || c.alt.includes('吉他谱')
+    )
+    return hits.length > 0 ? { list: hits, semantic: true } : { list, semantic: false }
+  }
+
+  // Attempts, narrowest first. Widening is not a fallback for a broken
+  // page, it is the normal path for 吉他园地 (pages in a slider outside
+  // the article body) — so an empty first attempt costs one small
+  // download, never the import.
+  let attempts
   if (isBilibiliArticle(url)) {
-    candidates = extractBilibiliImages(html).map((c) => ({
+    const bili = extractBilibiliImages(html).map((c) => ({
       ...c,
       url: cleanBilibiliUrl(c.url),
     }))
+    attempts = [{ list: bili, semantic: false, scope: '' }]
   } else {
-    candidates = dropScaledCopies(
-      extractImageCandidates(html, finalUrl)
-        .map((c) => ({ ...c, url: cleanBilibiliUrl(c.url) }))
-        .filter((c) => !NOISE.test(c.url)),
-      log
-    )
-    const hits = candidates.filter(
-      (c) => (name && c.alt.includes(name)) || c.alt.includes('吉他谱')
-    )
-    if (hits.length > 0) {
-      candidates = hits
-      semantic = true
-    }
+    const { scoped, page } = sheetCandidates(html, finalUrl)
+    attempts =
+      scoped.length > 0
+        ? [{ ...narrow(scoped), scope: '正文区' }, { ...narrow(page), scope: '整页' }]
+        : [{ ...narrow(page), scope: '' }]
   }
 
-  if (candidates.length === 0) {
+  if (attempts.every((a) => a.list.length === 0)) {
     throw new Error('页面里没找到图片，可能需要登录或为 JS 动态渲染')
   }
 
-  // SSRF: image srcs come from (attacker-controllable) page content,
-  // so drop any that resolve to internal/reserved addresses before
-  // we fetch them. Done concurrently — these are read-only checks.
-  const verdicts = await Promise.all(candidates.map((c) => isPublicHttpUrl(c.url)))
-  const blocked = candidates.length - verdicts.filter(Boolean).length
-  candidates = candidates.filter((_, i) => verdicts[i])
-  if (blocked > 0) log(`已拦截 ${blocked} 个内网/非法图片地址`)
-  if (candidates.length === 0) {
-    throw new Error('候选图片均指向内网/保留地址，已全部拦截')
-  }
-  log(`候选图片 ${candidates.length} 张${semantic ? '（alt 语义命中）' : ''}…`)
-
-  const referer = isBilibiliArticle(url) ? 'https://www.bilibili.com' : finalUrl
-  const images = []
-  for (const { url: imgUrl } of candidates) {
-    try {
-      const result = await downloadImage(imgUrl, referer, dispatcher)
-      if (!result || result.data.length < MIN_IMAGE_KB * 1024) continue
-      const size = getImageSize(result.data)
-      if (size && size.height < MIN_SHEET_HEIGHT) continue
-      images.push({ data: result.data, ext: result.ext, ...(size ?? {}) })
-      log(`  ✓ ${images.length}${result.ext}${size ? ` ${size.width}×${size.height}` : ''}`)
-    } catch (error) {
-      log(`  ✗ ${imgUrl}：${error.message}`)
-    }
-    await sleep(POLITE_DELAY_MS)
+  let images = []
+  let reachable = false
+  for (const attempt of attempts) {
+    const screened = await screenPublic(attempt.list, log)
+    if (screened.length === 0) continue
+    reachable = true
+    const tags = [attempt.scope, attempt.semantic ? 'alt 语义命中' : ''].filter(Boolean)
+    log(`候选图片 ${screened.length} 张${tags.length ? `（${tags.join('，')}）` : ''}…`)
+    images = await downloadSheets(screened, referer, dispatcher, log)
+    if (images.length > 0) break
+    if (attempt.scope === '正文区') log('正文区没有谱图，改扫整页…')
   }
 
   if (images.length === 0) {
-    throw new Error('没有符合谱图条件的图片（高度均 <500px 或下载失败）')
+    throw new Error(
+      reachable
+        ? '没有符合谱图条件的图片（高度均 <500px 或下载失败）'
+        : '候选图片均指向内网/保留地址，已全部拦截'
+    )
   }
   return { images, finalUrl, title: pageTitle }
 }
@@ -564,43 +671,46 @@ const PREVIEW_PROBE_LIMIT = 6
 // One page fetch + ≤6 image probes per click — never a search-time burst.
 /**
  * @param {string} url
- * @param {{ name?: string, dispatcher?: any, signal?: AbortSignal, allowHost?: (u: string) => boolean }} [opts]
+ * @param {{ name?: string, dispatcher?: any, signal?: AbortSignal, allowHost?: (u: string) => boolean, page?: { html: string, finalUrl: string } }} [opts] `page` skips the fetch when the caller already has it
  * @returns {Promise<{ image: string, referer: string, data: Buffer, contentType: string }>}
  */
-export async function findPreviewImage(url, { name = '', dispatcher, signal, allowHost } = {}) {
+export async function findPreviewImage(url, { name = '', dispatcher, signal, allowHost, page } = {}) {
   await assertPublicHttpUrl(url)
-  const { html, finalUrl } = await fetchPage(url, dispatcher, { signal })
+  const { html, finalUrl } = page ?? (await fetchPage(url, dispatcher, { signal }))
   if (!isBilibiliArticle(url) && detectPaywall(html)) {
     throw new Error('付费谱，无可预览图')
   }
-  let candidates = isBilibiliArticle(url)
-    ? extractBilibiliImages(html).map((c) => ({ ...c, url: cleanBilibiliUrl(c.url) }))
-    : dropScaledCopies(
-        extractImageCandidates(html, finalUrl)
-          .map((c) => ({ ...c, url: cleanBilibiliUrl(c.url) }))
-          .filter((c) => !NOISE.test(c.url)),
-        () => {}
-      )
-  // SSRF: image srcs are attacker-controllable — drop internal targets
-  // before the proxy is ever pointed at them.
-  const verdicts = await Promise.all(candidates.map((c) => isPublicHttpUrl(c.url)))
-  candidates = candidates.filter((_, i) => verdicts[i])
-  if (candidates.length === 0) throw new Error('没找到可预览的谱图')
+  // Same narrowest-first order as the import, so what the 预览 shows is
+  // the page the import would actually stage — on 绵羊乐谱 the whole-page
+  // list is dominated by other songs' 相关推荐 thumbnails.
+  let lists
+  if (isBilibiliArticle(url)) {
+    lists = [extractBilibiliImages(html).map((c) => ({ ...c, url: cleanBilibiliUrl(c.url) }))]
+  } else {
+    const { scoped, page } = sheetCandidates(html, finalUrl)
+    lists = scoped.length > 0 ? [scoped, page] : [page]
+  }
 
   // Probe semantic-alt hits (song name / "吉他谱") first, then the rest.
   const isSemantic = (c) => (name && c.alt.includes(name)) || c.alt.includes('吉他谱')
-  const ordered = [...candidates.filter(isSemantic), ...candidates.filter((c) => !isSemantic(c))]
   const referer = isBilibiliArticle(url) ? 'https://www.bilibili.com' : finalUrl
 
-  for (const c of ordered.slice(0, PREVIEW_PROBE_LIMIT)) {
-    try {
-      const { data, contentType } = await fetchImageBytes(c.url, { referer, dispatcher, signal, allowHost })
-      if (data.length < MIN_IMAGE_KB * 1024) continue // too small → logo/icon
-      const size = getImageSize(data)
-      if (size && size.height < MIN_SHEET_HEIGHT) continue // banner/cover, not a sheet
-      return { image: c.url, referer, data, contentType }
-    } catch {
-      // unreachable/forbidden candidate — try the next
+  for (const list of lists) {
+    // SSRF: image srcs are attacker-controllable — drop internal targets
+    // before the proxy is ever pointed at them.
+    const verdicts = await Promise.all(list.map((c) => isPublicHttpUrl(c.url)))
+    const safe = list.filter((_, i) => verdicts[i])
+    const ordered = [...safe.filter(isSemantic), ...safe.filter((c) => !isSemantic(c))]
+    for (const c of ordered.slice(0, PREVIEW_PROBE_LIMIT)) {
+      try {
+        const { data, contentType } = await fetchImageBytes(c.url, { referer, dispatcher, signal, allowHost })
+        if (data.length < MIN_IMAGE_KB * 1024) continue // too small → logo/icon
+        const size = getImageSize(data)
+        if (size && size.height < MIN_SHEET_HEIGHT) continue // banner/cover, not a sheet
+        return { image: c.url, referer, data, contentType }
+      } catch {
+        // unreachable/forbidden candidate — try the next
+      }
     }
   }
   throw new Error('没找到可预览的谱图')
